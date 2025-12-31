@@ -161,7 +161,17 @@ public class ScheduledTask
 
             }
             await SetState(TaskState.Running);
-            await (Task)_taskToBeScheduled.DynamicInvoke(args.ToArray())!;
+
+            var result = _taskToBeScheduled.DynamicInvoke(args.ToArray())!;
+            if (result is ValueTask valueTask)
+            {
+                await valueTask;
+            }
+            else
+            {
+                await (Task)result;
+            }
+
             await SetState(TaskState.Scheduled);
         }
     }
