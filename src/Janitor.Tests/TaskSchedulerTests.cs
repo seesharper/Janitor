@@ -61,7 +61,7 @@ public class SchedulerTests : IDisposable
             config
                 .WithName(TestTaskName)
                 .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) =>
+                .WithScheduledTask((SampleDependency sampleDependency, CancellationToken ct) =>
                 {
                     SetInvocation(TestTaskName);
                     return ValueTask.CompletedTask;
