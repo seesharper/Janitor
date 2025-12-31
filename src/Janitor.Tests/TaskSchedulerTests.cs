@@ -53,6 +53,25 @@ public class SchedulerTests : IDisposable
     }
 
     [Fact]
+    public async Task ShouldInvokeScheduledTaskWithValueTask()
+    {
+        await WaitAWhile();
+        _taskRunner.Schedule(config =>
+        {
+            config
+                .WithName(TestTaskName)
+                .WithSchedule(new TestSchedule())
+                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) =>
+                {
+                    SetInvocation(TestTaskName);
+                    return ValueTask.CompletedTask;
+                });
+        });
+        await WaitAWhile();
+        VerifyInvoked(TestTaskName);
+    }
+
+    [Fact]
     public async Task ShouldInvokeStateHandler()
     {
         await WaitAWhile();
