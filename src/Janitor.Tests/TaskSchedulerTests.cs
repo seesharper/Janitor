@@ -820,6 +820,24 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ShouldIgnoreStartOfTaskThatIsAlreadyStarted()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        fixture.Schedule(TaskName, () => { }, stateHandler: _recorder.Handler);
+        var task = fixture.GetTask(TaskName);
+
+        await fixture.Janitor.Start(TaskName);
+        task.State.Should().Be(TaskState.ScheduleRequested);
+
+        fixture.StartJanitor();
+        await task.UntilState(TaskState.Scheduled);
+        await fixture.Janitor.Start(TaskName);
+
+        task.State.Should().Be(TaskState.Scheduled);
+        _recorder.States.Should().Equal(TaskState.ScheduleRequested, TaskState.Scheduled);
+    }
+
+    [Fact]
     public async Task ShouldNotStartTaskThatWasStoppedBeforeJanitorStarted()
     {
         await using var fixture = new JanitorFixture(start: false);
