@@ -8,6 +8,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The build script uses the latest tag as the package version, so tags and history are needed.
+          fetch-depth: 0
       - name: Install .Net
         uses: actions/setup-dotnet@v4
         with:
