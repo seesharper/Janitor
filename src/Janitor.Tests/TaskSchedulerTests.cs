@@ -1,402 +1,797 @@
-using System.Collections;
 using System.Collections.Concurrent;
-using System.Text;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
+
 namespace Janitor.Tests;
 
-public class SchedulerTests : IDisposable
+public class SchedulerTests
 {
-    private readonly CancellationTokenSource _cancellationTokenSource;
-    private readonly IJanitor _taskRunner;
-    private readonly ConcurrentDictionary<string, bool> _invocationMap = new ConcurrentDictionary<string, bool>();
+    private const string TaskName = "TestTask";
 
-    private const string TestTaskName = "TestTask";
+    private readonly Counter _counter = new();
+    private readonly StateRecorder _recorder = new();
+    private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private readonly List<string> _logMessages = new List<string>();
-
-    public SchedulerTests()
+    // Signals that it has started and waits for the gate, ignoring its cancellation token.
+    private async Task BlockingTask()
     {
-        var serviceCollection = new ServiceCollection();
-        serviceCollection.AddScoped<SampleDependency>();
-        serviceCollection.AddLogging(lb =>
-        {
-            lb.AddConsole().SetMinimumLevel(LogLevel.Debug);
-            lb.AddProvider(new TestLoggerProvider(_logMessages));
-        });
-        serviceCollection.AddJanitor((sp, config) => { });
-        var serviceProvider = serviceCollection.BuildServiceProvider();
-        _cancellationTokenSource = new CancellationTokenSource();
-        _taskRunner = serviceProvider.GetRequiredService<IJanitor>();
-        Task.Run(async () => await _taskRunner.Start(_cancellationTokenSource.Token));
+        _counter.Increment();
+        _started.TrySetResult();
+        await _gate.Task;
     }
 
-    public void Dispose()
+    // Signals that it has started and waits until its cancellation token is cancelled.
+    private async Task WaitForCancellationTask(CancellationToken cancellationToken)
     {
-        _cancellationTokenSource.Cancel();
+        _counter.Increment();
+        _started.TrySetResult();
+        await Task.Delay(Timeout.Infinite, cancellationToken);
     }
 
     [Fact]
     public async Task ShouldInvokeScheduledTask()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await WaitAWhile();
-        VerifyInvoked(TestTaskName);
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, (SampleDependency sampleDependency, CancellationToken cancellationToken) => _counter.Increment());
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+
+        await _counter.WaitFor(1);
     }
 
     [Fact]
-    public async Task ShouldInvokeScheduledTaskWithValueTask()
+    public async Task ShouldInvokeScheduledTaskOnEveryOccurrence()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment());
+
+        for (var occurrence = 1; occurrence <= 3; occurrence++)
         {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask((SampleDependency sampleDependency, CancellationToken ct) =>
-                {
-                    SetInvocation(TestTaskName);
-                    return ValueTask.CompletedTask;
-                });
-        });
-        await WaitAWhile();
-        VerifyInvoked(TestTaskName);
+            var due = await fixture.AdvanceToNextOccurrence(TaskName);
+            due.Should().Be(JanitorFixture.StartTime.UtcDateTime + (occurrence * JanitorFixture.DefaultInterval));
+            await _counter.WaitFor(occurrence);
+        }
     }
 
     [Fact]
-    public async Task ShouldInvokeStateHandler()
+    public async Task ShouldExposeNextOccurrence()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => { });
+        var task = fixture.GetTask(TaskName);
+
+        await Wait.Until(
+            () => task.NextOccurrence == JanitorFixture.StartTime.UtcDateTime + JanitorFixture.DefaultInterval,
+            "the next occurrence to be reported");
+        task.NextOccurrence!.Value.Kind.Should().Be(DateTimeKind.Utc);
+    }
+
+    [Fact]
+    public async Task ShouldSupportSynchronousAndAsynchronousDelegates()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        Delegate[] delegates =
+        [
+            () => _counter.Increment(),
+            () => { _counter.Increment(); return Task.CompletedTask; },
+            async () => { await Task.Yield(); _counter.Increment(); return 42; },
+            () => { _counter.Increment(); return ValueTask.CompletedTask; },
+            () => { _counter.Increment(); return ValueTask.FromResult(42); },
+        ];
+
+        for (var i = 0; i < delegates.Length; i++)
         {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName))
-                .WithStateHandler(async (SampleDependency sampleDependency) => SetInvocation(sampleDependency.GetType().Name));
+            fixture.Schedule($"Task{i}", delegates[i]);
+            await fixture.Janitor.Run($"Task{i}");
+        }
 
+        _counter.Count.Should().Be(delegates.Length);
+    }
+
+    [Fact]
+    public async Task ShouldRejectUnsupportedDelegates()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+
+        Action asyncVoid = async () => await Task.Yield();
+        fixture.Invoking(f => f.Schedule(TaskName, asyncVoid)).Should().Throw<ArgumentException>().WithMessage("*async void*");
+        fixture.Invoking(f => f.Schedule(TaskName, () => 42)).Should().Throw<ArgumentException>().WithMessage("*must return*");
+        fixture.Invoking(f => f.Schedule(TaskName, () => { }, stateHandler: () => "Not a task")).Should().Throw<ArgumentException>().WithMessage("*must return*");
+        fixture.Janitor.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ShouldRequireNameScheduleAndTask()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        var schedule = new IntervalSchedule(JanitorFixture.DefaultInterval);
+        Action task = () => { };
+
+        fixture.Invoking(f => f.Janitor.Schedule(b => b.WithSchedule(schedule).WithScheduledTask(task)))
+            .Should().Throw<InvalidOperationException>().WithMessage("*name*");
+        fixture.Invoking(f => f.Janitor.Schedule(b => b.WithName(TaskName).WithScheduledTask(task)))
+            .Should().Throw<InvalidOperationException>().WithMessage("*schedule*");
+        fixture.Invoking(f => f.Janitor.Schedule(b => b.WithName(TaskName).WithSchedule(schedule)))
+            .Should().Throw<InvalidOperationException>().WithMessage("*WithScheduledTask*");
+        fixture.Invoking(f => f.Janitor.Schedule(b => b.WithName(" "))).Should().Throw<ArgumentException>();
+        fixture.Invoking(f => f.Janitor.Schedule(b => b.WithSchedule(null!))).Should().Throw<ArgumentNullException>();
+        fixture.Janitor.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ShouldInjectServiceScopeAndScopedServices()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        var resolvedFromScope = false;
+        DisposableDependency? dependency = null;
+        fixture.Schedule(TaskName, (IServiceScope scope, DisposableDependency disposableDependency, IServiceProvider serviceProvider) =>
+        {
+            dependency = disposableDependency;
+            resolvedFromScope = ReferenceEquals(scope.ServiceProvider.GetRequiredService<DisposableDependency>(), disposableDependency)
+                && ReferenceEquals(serviceProvider.GetRequiredService<DisposableDependency>(), disposableDependency);
         });
-        await WaitAWhile();
-        await _taskRunner.Pause(TestTaskName);
-        await WaitAWhile();
 
-        VerifyInvoked(typeof(SampleDependency).Name);
+        await fixture.Janitor.Run(TaskName);
+
+        resolvedFromScope.Should().BeTrue();
+        dependency!.IsDisposed.Should().BeTrue("the scope is disposed when the execution has completed");
+    }
+
+    [Fact]
+    public async Task ShouldNotFlowExecutionContextOfCallerIntoTask()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        var asyncLocal = new AsyncLocal<string>();
+        string? valueSeenByTask = "not invoked";
+        fixture.Schedule(TaskName, () => { valueSeenByTask = asyncLocal.Value; });
+
+        asyncLocal.Value = "Set by the caller";
+        await fixture.Janitor.Run(TaskName);
+
+        valueSeenByTask.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ShouldInvokeStateHandlerWithNameStateAndException()
+    {
+        await using var fixture = new JanitorFixture();
+        var invocations = new ConcurrentQueue<(string Name, TaskState State, Exception? Exception)>();
+        fixture.Schedule(
+            TaskName,
+            (CancellationToken cancellationToken) => Task.FromException(new Exception("Failed")),
+            stateHandler: (string name, TaskState state, Exception? exception) => invocations.Enqueue((name, state, exception)));
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await fixture.GetTask(TaskName).UntilState(TaskState.Failed);
+
+        await Wait.Until(() => invocations.Any(i => i.State == TaskState.Failed), "the state handler to see the failure");
+        var failure = invocations.Single(i => i.State == TaskState.Failed);
+        failure.Name.Should().Be(TaskName);
+        failure.Exception!.Message.Should().Be("Failed");
+        invocations.Where(i => i.State != TaskState.Failed).Should().OnlyContain(i => i.Exception == null);
+        fixture.Logs.Messages.Should().Contain("Failed to execute background task 'TestTask'");
+    }
+
+    [Fact]
+    public async Task ShouldKeepSchedulingTaskAfterFailure()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () =>
+        {
+            _counter.Increment();
+            throw new Exception("Failed");
+        });
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await fixture.GetTask(TaskName).UntilState(TaskState.Failed);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+
+        await _counter.WaitFor(2);
+    }
+
+    [Fact]
+    public async Task ShouldLogFailingStateHandlerAndKeepRunning()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment(), stateHandler: () => Task.FromException(new Exception("Handler failed")));
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(1);
+
+        await Wait.Until(() => fixture.Logs.Messages.Contains("Failed to invoke state handler for task 'TestTask'"), "the handler failure to be logged");
+    }
+
+    [Fact]
+    public async Task ShouldGiveStateHandlerLiveScopedServices()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        var disposedWhenInvoked = new ConcurrentQueue<bool>();
+        fixture.Schedule(TaskName, () => { }, stateHandler: (DisposableDependency dependency) => disposedWhenInvoked.Enqueue(dependency.IsDisposed));
+
+        await fixture.Janitor.Run(TaskName);
+
+        disposedWhenInvoked.Should().NotBeEmpty().And.OnlyContain(isDisposed => !isDisposed);
+    }
+
+    [Fact]
+    public async Task ShouldReportStatesInOrderWhenStoppingAndStarting()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment(), stateHandler: _recorder.Handler);
+        var task = fixture.GetTask(TaskName);
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(1);
+        await task.UntilState(TaskState.Scheduled);
+        await fixture.Janitor.Stop(TaskName);
+        await fixture.Janitor.Start(TaskName);
+
+        _recorder.States.Should().Equal(
+            TaskState.ScheduleRequested,
+            TaskState.Scheduled,
+            TaskState.Running,
+            TaskState.Scheduled,
+            TaskState.StopRequested,
+            TaskState.Stopped,
+            TaskState.ScheduleRequested,
+            TaskState.Scheduled);
     }
 
     [Fact]
     public async Task ShouldPauseAndResumeTask()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await WaitAWhile();
-        VerifyInvoked(TestTaskName);
-        await _taskRunner.Pause(TestTaskName);
-        var task = _taskRunner.Single().State.Should().Be(TaskState.Paused);
-        ResetInvocation(TestTaskName);
-        await WaitAWhile();
-        VerifyNotInvoked(TestTaskName);
-        await _taskRunner.Resume(taskName: TestTaskName);
-        await WaitAWhile();
-        VerifyInvoked(TestTaskName);
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment());
+        var task = fixture.GetTask(TaskName);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(1);
+
+        await fixture.Janitor.Pause(TaskName);
+        await task.UntilState(TaskState.Paused);
+        var skipped = await fixture.AdvanceToNextOccurrence(TaskName);
+        await Wait.Until(() => task.NextOccurrence > skipped, "the paused occurrence to be skipped");
+        _counter.Count.Should().Be(1);
+        fixture.Logs.Messages.Should().Contain(m => m.StartsWith("Skipping the occurrence"));
+
+        await fixture.Janitor.Resume(TaskName);
+        task.State.Should().Be(TaskState.Scheduled);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(2);
     }
 
     [Fact]
-    public async Task ShouldHandleAndLogFailingTask()
+    public async Task ShouldPauseTaskAfterCurrentExecutionWhenPausedWhileRunning()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-       {
-           config
-               .WithName(TestTaskName)
-               .WithSchedule(new TestSchedule())
-               .WithStateHandler(async (TaskState taskState, string name, Exception exception) =>
-               {
-                   if (taskState == TaskState.Failed)
-                   {
-                       exception.Message.Should().Be("Failed");
-                       name.Should().Be(TestTaskName);
-                       SetInvocation("StateHandler");
-                   }
-               })
-               .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) =>
-               {
-                   throw new Exception("Failed");
-               });
-       });
-        await WaitAWhile();
-        VerifyInvoked("StateHandler");
-        _logMessages.Should().Contain(m => m == "Failed to execute background task 'TestTask'");
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, BlockingTask);
+        var task = fixture.GetTask(TaskName);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
+
+        await fixture.Janitor.Pause(TaskName);
+        task.State.Should().Be(TaskState.Running);
+        _gate.SetResult();
+
+        await task.UntilState(TaskState.Paused);
+        var skipped = await fixture.AdvanceToNextOccurrence(TaskName);
+        await Wait.Until(() => task.NextOccurrence > skipped, "the paused occurrence to be skipped");
+        _counter.Count.Should().Be(1);
     }
 
     [Fact]
-    public async Task ShouldStopAndStartTask()
+    public async Task ShouldWaitForExecutionToCompleteWhenStoppingTaskThatIgnoresCancellation()
     {
-        ConcurrentQueue<TaskState> states = new ConcurrentQueue<TaskState>(new[] { TaskState.ScheduleRequested, TaskState.Scheduled, TaskState.Running, TaskState.StopRequested, TaskState.Stopped, TaskState.ScheduleRequested, TaskState.Scheduled, TaskState.Running });
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, BlockingTask);
+        var task = fixture.GetTask(TaskName);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
 
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithStateHandler(async (TaskState taskState) =>
-                {
-                    var nextState = states.TryDequeue(out var state) ? state : TaskState.Stopped;
-                    taskState.Should().Be(nextState);
-                })
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await WaitAWhile();
-        await _taskRunner.Stop(taskName: TestTaskName);
-        // _taskRunner.Single().State.Should().Be(TaskState.StopRequested);
-        // await Task.Delay(millisecondsDelay: 200);
-        //_taskRunner.Single().State.Should().Be(TaskState.Stopped);
-        await WaitAWhile();
-        await _taskRunner.Start(taskName: TestTaskName);
-        // _taskRunner.Single().State.Should().Be(TaskState.ScheduleRequested);
-        // await Task.Delay(millisecondsDelay: 200);
-        // _taskRunner.Single().State.Should().Be(TaskState.Scheduled);
-        // ResetInvocation(TestTaskName);
-        await WaitAWhile();
-        await WaitAWhile();
-        // VerifyInvoked(TestTaskName);
-        states.Should().BeEmpty();
+        var stop = fixture.Janitor.Stop(TaskName);
+        await task.UntilState(TaskState.StopRequested);
+        stop.IsCompleted.Should().BeFalse();
+        _gate.SetResult();
+        await stop.WaitAsync(JanitorFixture.Timeout);
+
+        task.State.Should().Be(TaskState.Stopped);
+        task.NextOccurrence.Should().BeNull();
+
+        await fixture.Janitor.Start(TaskName);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(2);
     }
 
     [Fact]
-    public async Task ShouldHandleAndLogFailingStateHandler()
+    public async Task ShouldRestartTaskWhenStartedWhileStopping()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithStateHandler(async () =>
-                {
-                    throw new Exception("");
-                })
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await WaitAWhile();
-        _logMessages.Should().Contain(m => m == "Failed to invoke state handler for task 'TestTask'");
-    }
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, WaitForCancellationTask);
+        var task = fixture.GetTask(TaskName);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
 
-    [Fact]
-    public async Task ShouldPreserveExistingTasksWhenAddingNewTask()
-    {
-        await WaitAWhile();
+        var stop = fixture.Janitor.Stop(TaskName);
+        var start = fixture.Janitor.Start(TaskName);
+        await Task.WhenAll(stop, start).WaitAsync(JanitorFixture.Timeout);
 
-        _taskRunner.Schedule(config =>
-       {
-           config
-               .WithName("1")
-               .WithSchedule(new TestSchedule())
-               .WithScheduledTask(async (CancellationToken ct) => SetInvocation("1"));
-       });
-
-        await WaitAWhile();
-
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName("2")
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (CancellationToken ct) => SetInvocation("2"));
-        });
-
-        await WaitAWhile();
-        _taskRunner.Should().AllSatisfy(st => st.State.Should().BeOneOf(TaskState.Running, TaskState.Scheduled));
-
-        await _taskRunner.Pause("1");
-
-        await WaitAWhile();
-
-        _taskRunner.Schedule(config =>
-       {
-           config
-               .WithName("3")
-               .WithSchedule(new TestSchedule())
-               .WithScheduledTask(async (CancellationToken ct) => SetInvocation("3"));
-       });
-
-        _taskRunner.Single(st => st.Name == "1").State.Should().Be(TaskState.Paused);
-
-
-    }
-
-
-
-    [Fact]
-    public async Task ShouldInvokeScheduledTaskOnlyOnce()
-    {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-                config
-                .WithName(TestTaskName)
-                .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddMilliseconds(50)))
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName)));
-        await WaitAWhile();
-        VerifyInvoked(TestTaskName);
-    }
-
-    [Fact]
-    public async Task ShouldNotInvokeScheduledTaskOnlyOnceWithPassedDate()
-    {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddMilliseconds(-50)))
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await WaitAWhile();
-        VerifyNotInvoked(TestTaskName);
-    }
-
-    [Fact]
-    public async Task ShouldStopMainTaskWhenCancelled()
-    {
-        await WaitAWhile();
-        _cancellationTokenSource.Cancel();
-        await Task.Delay(1000);
+        task.State.Should().Be(TaskState.Scheduled);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(2);
     }
 
     [Fact]
     public async Task ShouldDeleteTask()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await WaitAWhile();
-        await _taskRunner.Delete(TestTaskName);
-        await WaitAWhile();
-        _taskRunner.Should().NotContain(st => st.Name == TestTaskName);
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => { }, stateHandler: _recorder.Handler);
+        var task = fixture.GetTask(TaskName);
+        await task.UntilState(TaskState.Scheduled);
+
+        await fixture.Janitor.Delete(TaskName);
+
+        fixture.Janitor.Should().BeEmpty();
+        task.State.Should().Be(TaskState.Deleted);
+        _recorder.States.Should().EndWith([TaskState.DeleteRequested, TaskState.Deleted]);
     }
 
     [Fact]
-    public async Task ShouldScheduleTaskWithLongDelay()
+    public async Task ShouldWaitForExecutionToCompleteWhenDeletingTaskThatIgnoresCancellation()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddYears(1)))
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, BlockingTask);
+        var task = fixture.GetTask(TaskName);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
 
-        await WaitAWhile();
+        var delete = fixture.Janitor.Delete(TaskName);
+        await task.UntilState(TaskState.DeleteRequested);
+        delete.IsCompleted.Should().BeFalse();
+        fixture.Janitor.Should().ContainSingle();
+        _gate.SetResult();
+        await delete.WaitAsync(JanitorFixture.Timeout);
 
-        await _taskRunner.Delete(TestTaskName);
-
-        await WaitAWhile();
-
-        _taskRunner.Should().BeEmpty();
-    }
-
-
-    [Fact]
-    public async Task ShouldEnumerateScheduledTasks()
-    {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        ((IEnumerable)_taskRunner).GetEnumerator().Should().NotBeNull();
+        fixture.Janitor.Should().BeEmpty();
+        task.State.Should().Be(TaskState.Deleted);
     }
 
     [Fact]
-    public async Task ShouldRunTask()
+    public async Task ShouldManageTaskWhileJanitorIsNotRunning()
     {
-        await WaitAWhile();
-        _taskRunner.Schedule(config =>
-        {
-            config
-                .WithName(TestTaskName)
-                .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddYears(1)))
-                .WithScheduledTask(async (SampleDependency sampleDependency, CancellationToken ct) => SetInvocation(TestTaskName));
-        });
-        await _taskRunner.Run(TestTaskName);
+        await using var fixture = new JanitorFixture(start: false);
+        fixture.Schedule(TaskName, () => { });
+        var task = fixture.GetTask(TaskName);
+        task.State.Should().Be(TaskState.ScheduleRequested);
 
-        VerifyInvoked(TestTaskName);
+        await fixture.Janitor.Stop(TaskName);
+        task.State.Should().Be(TaskState.Stopped);
+        await fixture.Janitor.Pause(TaskName);
+        task.State.Should().Be(TaskState.Stopped, "pausing a stopped task only takes effect when it starts");
+        await fixture.Janitor.Start(TaskName);
+        task.State.Should().Be(TaskState.ScheduleRequested);
+
+        fixture.StartJanitor();
+        await task.UntilState(TaskState.Paused);
+
+        await fixture.Janitor.Delete(TaskName);
+        fixture.Janitor.Should().BeEmpty();
     }
 
     [Fact]
-    public async Task ShouldHandleAddingMultipleTasks()
+    public async Task ShouldReportFailureAndStopTaskWhenScheduleThrows()
     {
-        _taskRunner
-        .Schedule(builder =>
-        {
-            builder
-                .WithName("First")
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async () => SetInvocation("First"));
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment(), new ThrowingSchedule(), _recorder.Handler);
 
-        })
-        .Schedule(builder =>
-        {
-            builder
-                .WithName("Second")
-                .WithSchedule(new TestSchedule())
-                .WithScheduledTask(async () => SetInvocation("Second"));
+        await fixture.GetTask(TaskName).UntilState(TaskState.Stopped);
+        await _recorder.WaitForCount(5);
 
+        _recorder.States.Should().Equal(TaskState.ScheduleRequested, TaskState.Scheduled, TaskState.Failed, TaskState.StopRequested, TaskState.Stopped);
+        _recorder.Entries.Single(e => e.State == TaskState.Failed).Exception.Should().BeOfType<InvalidOperationException>();
+        fixture.Logs.Messages.Should().Contain("Failed to get the next occurrence for task 'TestTask'. The task has been stopped.");
+
+        // The janitor keeps running other tasks.
+        fixture.Schedule("Other", () => _counter.Increment());
+        await fixture.AdvanceToNextOccurrence("Other");
+        await _counter.WaitFor(1);
+    }
+
+    [Fact]
+    public async Task ShouldExecuteRunOnceTaskOnceAndDeleteIt()
+    {
+        await using var fixture = new JanitorFixture();
+        var due = JanitorFixture.StartTime.UtcDateTime.AddMinutes(1);
+        fixture.Schedule(TaskName, () => _counter.Increment(), new RunOnceSchedule(due), _recorder.Handler);
+
+        // The clock is moved to exactly the due time and doesn't move while the task executes.
+        // Asking the schedule for the next occurrence at that time returns the same occurrence again.
+        (await fixture.AdvanceToNextOccurrence(TaskName)).Should().Be(due);
+
+        await Wait.Until(() => !fixture.Janitor.Any(), "the task to be deleted");
+        await _recorder.WaitForCount(6);
+        _counter.Count.Should().Be(1);
+        _recorder.States.Should().Equal(
+            TaskState.ScheduleRequested,
+            TaskState.Scheduled,
+            TaskState.Running,
+            TaskState.Scheduled,
+            TaskState.DeleteRequested,
+            TaskState.Deleted);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(-1)]
+    public async Task ShouldDeleteTaskWithoutExecutingItWhenThereIsNoFutureOccurrence(int? secondsFromNow)
+    {
+        await using var fixture = new JanitorFixture();
+        DateTime? next = secondsFromNow is null ? null : JanitorFixture.StartTime.UtcDateTime.AddSeconds(secondsFromNow.Value);
+        fixture.Schedule(TaskName, () => _counter.Increment(), new FixedSchedule(next));
+
+        await Wait.Until(() => !fixture.Janitor.Any(), "the task to be deleted");
+
+        _counter.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ShouldNotExecuteRunOnceTaskWithPassedDate()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment(), new RunOnceSchedule(JanitorFixture.StartTime.UtcDateTime.AddMilliseconds(-50)));
+
+        await Wait.Until(() => !fixture.Janitor.Any(), "the task to be deleted");
+
+        _counter.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ShouldTreatOccurrencesAsUtc()
+    {
+        await using var fixture = new JanitorFixture();
+        var kindsPassedToSchedule = new ConcurrentQueue<DateTimeKind>();
+        var unspecified = DateTime.SpecifyKind(JanitorFixture.StartTime.UtcDateTime.AddMinutes(1), DateTimeKind.Unspecified);
+        var schedule = new DelegateSchedule(utcNow =>
+        {
+            kindsPassedToSchedule.Enqueue(utcNow.Kind);
+            return utcNow < unspecified ? unspecified : null;
         });
+        fixture.Schedule(TaskName, () => _counter.Increment(), schedule);
+
+        (await fixture.AdvanceToNextOccurrence(TaskName)).Kind.Should().Be(DateTimeKind.Utc);
+
+        await Wait.Until(() => !fixture.Janitor.Any(), "the task to be deleted");
+        _counter.Count.Should().Be(1);
+        kindsPassedToSchedule.Should().HaveCount(2).And.OnlyContain(kind => kind == DateTimeKind.Utc);
     }
 
-
-    private void SetInvocation(string name) => _invocationMap[name] = true;
-
-    private void ResetInvocation(string name) => _invocationMap.Remove(name, out var _);
-
-    private void VerifyInvoked(string name)
+    [Fact]
+    public async Task ShouldExecuteTaskScheduledFarInTheFuture()
     {
-        _invocationMap.ContainsKey(name).Should().BeTrue();
-        _invocationMap[name].Should().BeTrue();
+        await using var fixture = new JanitorFixture();
+        var due = JanitorFixture.StartTime.UtcDateTime.AddYears(1);
+        fixture.Schedule(TaskName, () => _counter.Increment(), new RunOnceSchedule(due));
+        await Wait.Until(() => fixture.GetTask(TaskName).NextOccurrence == due, "the task to be scheduled");
+
+        // Long waits are split up, so the clock is checked again along the way.
+        fixture.Time.SetUtcNow(due.AddMinutes(-1));
+        await Task.Delay(100);
+        _counter.Count.Should().Be(0);
+
+        fixture.Time.SetUtcNow(due);
+        await _counter.WaitFor(1);
     }
 
-    private void VerifyNotInvoked(string name) => _invocationMap.Should().NotContainKey(name);
-
-
-    private Task WaitAWhile()
+    [Fact]
+    public async Task ShouldStopTasksAndWaitForThemWhenJanitorStops()
     {
-        return Task.Delay(200);
+        await using var fixture = new JanitorFixture();
+        var cleanedUp = false;
+        fixture.Schedule(
+            TaskName,
+            async (CancellationToken cancellationToken) =>
+            {
+                _started.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                finally
+                {
+                    await Task.Yield();
+                    cleanedUp = true;
+                }
+            },
+            stateHandler: _recorder.Handler);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
+
+        await fixture.StopJanitor();
+
+        cleanedUp.Should().BeTrue();
+        fixture.GetTask(TaskName).State.Should().Be(TaskState.Stopped);
+        _recorder.States.Should().EndWith([TaskState.StopRequested, TaskState.Stopped]);
     }
 
+    [Fact]
+    public async Task ShouldScheduleTasksAfterJanitorHasStoppedAndRunThemWhenStartedAgain()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule("Existing", () => { });
+        await fixture.GetTask("Existing").UntilState(TaskState.Scheduled);
+        await fixture.StopJanitor();
+        fixture.GetTask("Existing").State.Should().Be(TaskState.Stopped);
+
+        fixture.Schedule(TaskName, () => _counter.Increment());
+        fixture.GetTask(TaskName).State.Should().Be(TaskState.ScheduleRequested);
+
+        fixture.StartJanitor();
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(1);
+        await fixture.GetTask("Existing").UntilState(TaskState.Scheduled);
+    }
+
+    [Fact]
+    public async Task ShouldNotStartJanitorTwice()
+    {
+        await using var fixture = new JanitorFixture();
+
+        Func<Task> startAgain = () => fixture.Janitor.Start(CancellationToken.None);
+
+        await startAgain.Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task ShouldHandleConcurrentScheduling()
+    {
+        await using var fixture = new JanitorFixture();
+
+        await Task.WhenAll(Enumerable.Range(0, 100).Select(i => Task.Run(() => fixture.Schedule($"Task{i}", () => { }))));
+
+        fixture.Janitor.Should().HaveCount(100);
+        await Wait.Until(() => fixture.Janitor.All(task => task.State == TaskState.Scheduled), "all tasks to be scheduled");
+    }
+
+    [Fact]
+    public async Task ShouldStayConsistentWhenOperationsAreCalledConcurrently()
+    {
+        await using var fixture = new JanitorFixture(useFakeTime: false);
+        fixture.Schedule(TaskName, async () => { await Task.Yield(); _counter.Increment(); }, new IntervalSchedule(TimeSpan.FromMilliseconds(1)));
+        Func<string, Task>[] operations = [fixture.Janitor.Pause, fixture.Janitor.Resume, fixture.Janitor.Stop, fixture.Janitor.Start, fixture.Janitor.Run];
+
+        await Task.WhenAll(Enumerable.Range(0, 1000).Select(i => Task.Run(async () =>
+        {
+            try
+            {
+                await operations[i % operations.Length](TaskName);
+            }
+            catch (OperationCanceledException)
+            {
+                // A manual run that was cancelled by a concurrent stop.
+            }
+        }))).WaitAsync(JanitorFixture.Timeout);
+
+        await fixture.Janitor.Start(TaskName);
+        await fixture.Janitor.Resume(TaskName);
+        var count = _counter.Count;
+        await _counter.WaitFor(count + 3);
+        fixture.GetTask(TaskName).State.Should().BeOneOf(TaskState.Scheduled, TaskState.Running);
+    }
+
+    [Fact]
+    public async Task ShouldReplaceAndDeleteTaskWithSameName()
+    {
+        await using var fixture = new JanitorFixture();
+        var replacedCounter = new Counter();
+        fixture.Schedule(TaskName, () => replacedCounter.Increment());
+        var replaced = fixture.GetTask(TaskName);
+        await replaced.UntilState(TaskState.Scheduled);
+
+        fixture.Schedule(TaskName, () => _counter.Increment());
+
+        await replaced.UntilState(TaskState.Deleted);
+        fixture.Janitor.Should().ContainSingle().Which.Should().NotBeSameAs(replaced);
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _counter.WaitFor(1);
+        replacedCounter.Count.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ShouldReportFailureWhenTaskThrowsOperationCanceledExceptionOfItsOwn()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(
+            TaskName,
+            async (CancellationToken cancellationToken) =>
+            {
+                await Task.Yield();
+                throw new TaskCanceledException("The request timed out");
+            },
+            stateHandler: _recorder.Handler);
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await fixture.GetTask(TaskName).UntilState(TaskState.Failed);
+
+        await Wait.Until(() => _recorder.States.Contains(TaskState.Failed), "the state handler to see the failure");
+        _recorder.Entries.Single(e => e.State == TaskState.Failed).Exception.Should().BeOfType<TaskCanceledException>();
+        fixture.Logs.Messages.Should().Contain("Failed to execute background task 'TestTask'");
+    }
+
+    [Fact]
+    public async Task ShouldRunTaskWhenJanitorIsNotRunning()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        fixture.Schedule(TaskName, (SampleDependency sampleDependency, CancellationToken cancellationToken) => _counter.Increment());
+
+        await fixture.Janitor.Run(TaskName);
+
+        _counter.Count.Should().Be(1);
+        fixture.GetTask(TaskName).State.Should().Be(TaskState.ScheduleRequested);
+    }
+
+    [Fact]
+    public async Task ShouldNotResumePausedTaskWhenRunningItManually()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, () => _counter.Increment());
+        await fixture.GetTask(TaskName).UntilState(TaskState.Scheduled);
+        await fixture.Janitor.Pause(TaskName);
+
+        await fixture.Janitor.Run(TaskName);
+
+        _counter.Count.Should().Be(1);
+        fixture.GetTask(TaskName).State.Should().Be(TaskState.Paused);
+    }
+
+    [Fact]
+    public async Task ShouldRethrowExceptionFromManualRun()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, (CancellationToken cancellationToken) => Task.FromException(new InvalidOperationException("Boom")));
+
+        Func<Task> run = () => fixture.Janitor.Run(TaskName);
+
+        await run.Should().ThrowAsync<InvalidOperationException>().WithMessage("Boom");
+        fixture.GetTask(TaskName).State.Should().Be(TaskState.Failed);
+    }
+
+    [Fact]
+    public async Task ShouldNotOverlapManualRunWithScheduledExecution()
+    {
+        await using var fixture = new JanitorFixture();
+        var executing = 0;
+        var maxExecuting = 0;
+        fixture.Schedule(TaskName, async () =>
+        {
+            var current = Interlocked.Increment(ref executing);
+            InterlockedMax(ref maxExecuting, current);
+            await BlockingTask();
+            Interlocked.Decrement(ref executing);
+        });
+        await fixture.AdvanceToNextOccurrence(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
+
+        var run = fixture.Janitor.Run(TaskName);
+        await Task.Delay(100);
+        run.IsCompleted.Should().BeFalse();
+        _counter.Count.Should().Be(1);
+        _gate.SetResult();
+        await run.WaitAsync(JanitorFixture.Timeout);
+
+        _counter.Count.Should().Be(2);
+        maxExecuting.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task ShouldCancelManualRunWhenTaskIsStopped()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, WaitForCancellationTask, new RunOnceSchedule(JanitorFixture.StartTime.UtcDateTime.AddDays(1)));
+        var run = fixture.Janitor.Run(TaskName);
+        await _started.Task.WaitAsync(JanitorFixture.Timeout);
+
+        await fixture.Janitor.Stop(TaskName);
+
+        await run.Awaiting(r => r).Should().ThrowAsync<OperationCanceledException>();
+        fixture.GetTask(TaskName).State.Should().Be(TaskState.Stopped);
+    }
+
+    [Fact]
+    public async Task ShouldAllowTaskToDeleteItself()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(TaskName, async (IJanitor janitor) =>
+        {
+            _counter.Increment();
+            await janitor.Delete(TaskName);
+        });
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+
+        await Wait.Until(() => !fixture.Janitor.Any(), "the task to delete itself");
+        _counter.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task ShouldAllowStateHandlerToStopTask()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule(
+            TaskName,
+            (CancellationToken cancellationToken) => Task.FromException(new Exception("Failed")),
+            stateHandler: async (TaskState state, IJanitor janitor) =>
+            {
+                if (state == TaskState.Failed)
+                {
+                    await janitor.Stop(TaskName);
+                }
+            });
+
+        await fixture.AdvanceToNextOccurrence(TaskName);
+
+        await fixture.GetTask(TaskName).UntilState(TaskState.Stopped);
+    }
+
+    [Fact]
+    public async Task ShouldThrowDescriptiveExceptionForUnknownTask()
+    {
+        await using var fixture = new JanitorFixture();
+
+        Func<Task> pause = () => fixture.Janitor.Pause("Unknown");
+
+        await pause.Should().ThrowAsync<KeyNotFoundException>().WithMessage("No task named 'Unknown' has been scheduled.");
+    }
+
+    [Fact]
+    public async Task ShouldPreserveExistingTasksWhenAddingNewTask()
+    {
+        await using var fixture = new JanitorFixture();
+        fixture.Schedule("1", () => { });
+        fixture.Schedule("2", () => { });
+        await Wait.Until(() => fixture.Janitor.All(task => task.State == TaskState.Scheduled), "both tasks to be scheduled");
+        await fixture.Janitor.Pause("1");
+
+        fixture.Schedule("3", () => { });
+
+        await fixture.GetTask("3").UntilState(TaskState.Scheduled);
+        fixture.GetTask("1").State.Should().Be(TaskState.Paused);
+        fixture.GetTask("2").State.Should().Be(TaskState.Scheduled);
+    }
+
+    [Fact]
+    public async Task ShouldChainSchedulingAndEnumerateTasks()
+    {
+        await using var fixture = new JanitorFixture();
+        var schedule = new IntervalSchedule(JanitorFixture.DefaultInterval);
+
+        fixture.Janitor
+            .Schedule(builder => builder.WithName("First").WithSchedule(schedule).WithScheduledTask(() => { }))
+            .Schedule(builder => builder.WithName("Second").WithSchedule(schedule).WithScheduledTask(() => { }));
+
+        fixture.Janitor.Select(task => task.Name).Should().BeEquivalentTo("First", "Second");
+    }
+
+    [Fact]
+    public async Task ShouldExecuteTasksUsingSystemClock()
+    {
+        await using var fixture = new JanitorFixture(useFakeTime: false);
+
+        fixture.Schedule(TaskName, () => _counter.Increment(), new IntervalSchedule(TimeSpan.FromMilliseconds(20)));
+
+        await _counter.WaitFor(3);
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        var current = Volatile.Read(ref target);
+        while (value > current)
+        {
+            var previous = Interlocked.CompareExchange(ref target, value, current);
+            if (previous == current)
+            {
+                return;
+            }
+
+            current = previous;
+        }
+    }
 }
-
-
-public class TestSchedule : ISchedule
-{
-    public DateTime? GetNext(DateTime utcNow) => utcNow.AddMilliseconds(50);
-}
-
-public class SampleDependency
-{
-    public int MyProperty { get; set; }
-}
-
-

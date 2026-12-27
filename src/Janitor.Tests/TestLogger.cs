@@ -1,36 +1,34 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 
 namespace Janitor.Tests;
 
+public sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);
 
-public class TestLoggerProvider : ILoggerProvider
+/// <summary>
+/// Collects log entries in memory. Safe to use from multiple threads.
+/// </summary>
+public sealed class LogCollector : ILoggerProvider
 {
-    private readonly List<string> _logMessages;
+    private readonly ConcurrentQueue<LogEntry> _entries = new();
 
+    public IReadOnlyList<LogEntry> Entries => _entries.ToArray();
 
-    public TestLoggerProvider(List<string> logMessages)
+    public IReadOnlyList<string> Messages => _entries.Select(entry => entry.Message).ToArray();
+
+    public ILogger CreateLogger(string categoryName) => new Logger(_entries);
+
+    public void Dispose()
     {
-        _logMessages = logMessages;
     }
 
-    public ILogger CreateLogger(string categoryName) => new TestLogger(_logMessages);
-    public void Dispose() { }
-}
-
-public class TestLogger : ILogger
-{
-    private readonly List<string> _logMessages;
-
-    public TestLogger(List<string> logMessages)
+    private sealed class Logger(ConcurrentQueue<LogEntry> entries) : ILogger
     {
-        _logMessages = logMessages;
-    }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
-    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-    public bool IsEnabled(LogLevel logLevel) => true;
-    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-    {
-        var message = formatter(state, exception);
-        _logMessages.Add(message);
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => entries.Enqueue(new LogEntry(logLevel, formatter(state, exception), exception));
     }
 }
