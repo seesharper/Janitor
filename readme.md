@@ -1,216 +1,280 @@
 # Janitor
 
-The Janitor 
+A dead simple background task scheduler for .NET.
 
+## What is it?
 
+Janitor runs code in the background according to a schedule: once at a given time, at a fixed interval, or following a cron expression. There is no database, no persistence and no dashboard. It is just a task scheduler.
 
-## What is it? 
+## Why?
 
-Janitor is a simple background task runner that allows tasks to be scheduled for execution.
+Established frameworks such as [Quartz.NET](https://www.quartz-scheduler.net/) and [Hangfire](https://www.hangfire.io/) are great, but sometimes all we need is to run some code every now and then without bringing along a lot of baggage. Janitor only depends on the `Microsoft.Extensions` abstractions for dependency injection, logging and hosting.
 
-## Why 
+## Installation
 
-While established framework exists such as Quartz and Hangfire, sometimes we need something simple that
-don't bring a along to much baggage. Janitor has no database persistence or advanced features. It is just a task scheduler. No fuzz , nothing advanced. 
+```shell
+dotnet add package Janitor
+```
 
-## Getting started 
+Janitor targets .NET 10.
 
-Say that we have some arbitrary code like this 
+## Getting started
+
+Say that we have a method that sends emails to our valued customers:
 
 ```csharp
-public async Task SendEMailToValuedCustomers(CancellationToken ct)
+public async Task SendEmailToValuedCustomers(CancellationToken cancellationToken)
 {
-    // Code that send Emails here ...... 
-}  
+    // Code that sends emails here...
+}
 ```
 
-Say that we would want to execute `SendEMailToValuedCustomers` 
-
-The following code will schedule the method to execute in 60 seconds.
+The following code schedules the method to be executed once, 60 seconds from now:
 
 ```csharp
-_janitor.Schedule(config =>
-	config
-        .WithName(TestTaskName)
-        .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddSeconds(60)))
-        .WithScheduledTask(async (CancellationToken ct) => await SendEMailToValuedCustomers()));          
+janitor.Schedule(builder => builder
+    .WithName("SendEmails")
+    .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddSeconds(60)))
+    .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
 ```
 
-## Schedule 
+Tasks are executed once the janitor has been started, which is typically done by a hosted service. See [Hosting](#hosting) for a complete example.
 
-The Janitor uses an `ISchedule` to determine the date and time for the next execution of the task.
+## Schedules
+
+The janitor asks an `ISchedule` for the next point in time (UTC) at which a task should be executed:
 
 ```csharp
 public interface ISchedule
-{    
+{
     DateTime? GetNext(DateTime utcNow);
 }
 ```
 
-The purpose of `ISchedule` is to provide the `DateTime` for the next execution based upon the current `DateTime(UTC)`
-If the `GetNext` method return `null` or a point on time that has already passed the scheduled task will be removed from the Janitor.
-As long as we provide a `DateTime` representing some time in the future, the Janitor will schedule it for execution.
+`GetNext` is called when the task starts and again after each execution, with the current time (UTC). As long as it returns a point in time in the future, the task stays scheduled. The task is deleted from the janitor when `GetNext` returns:
 
-This means that we can implement an `ISchedule` that continuously just keeps giving back a new date based on for instance a cron expression.
+* `null`,
+* a point in time that has already passed, or
+* a point in time that isn't after the previous occurrence.
+
+If `GetNext` throws an exception, the task changes to the `Failed` state and is then stopped.
+
+Executions of a task never overlap. The next occurrence is calculated when the current execution has completed, so occurrences missed while a task was executing (or while the machine was asleep) are skipped rather than executed in a burst.
+
+### Run once
+
+Janitor comes with `RunOnceSchedule`, which executes a task once at the given point in time and then deletes it. If the point in time has already passed when the task is scheduled, the task is deleted without being executed.
+
+### Fixed interval
+
+A schedule that executes a task at a fixed interval can be implemented like this. The interval is measured from when the previous execution completed.
 
 ```csharp
-public class CronSchedule : ISchedule
+public class TimeSpanSchedule(TimeSpan interval) : ISchedule
 {
-    private readonly CronExpression _cronExpression;
-    
-    public CronSchedule(string cronExpression)
-        => _cronExpression = CronExpression.Parse(cronExpression);
- 
-    public DateTime? GetNext(DateTime utcNow)
-        => _cronExpression.GetNextOccurrence(utcNow);
+    public DateTime? GetNext(DateTime utcNow) => utcNow + interval;
 }
 ```
 
-> Note: The code above uses the [Cronos](https://github.com/HangfireIO/Cronos) library 
+### Cron expressions
 
-So say that we wanted to execute `SendEMailToValuedCustomers` every monday at 2PM. 
-
-```csharp
-_janitor.Schedule(config =>
-	config
-        .WithName(TestTaskName)
-        .WithSchedule(new CronSchedule("0 14 * * 1"))
-        .WithScheduledTask(async (CancellationToken ct) => await SendEMailToValuedCustomers(ct)));  
-```
-
-> We used [crontab guru](https://crontab.guru/) to generate the cron expression. 
-
-## Task Management
-
-Scheduled tasks can be added, stopped, started, paused and resumed at any time. 
-
-* Schedule - Schedules a new task with the Janitor.
-* Stop - Stops a scheduled task 
-* Start- Starts a scheduled task if it has been stopped
-* Pause - Pauses the task without stopping it. 
-* Resumes - Resumes a paused task
-* Delete - Deletes a task from the Janitor. 
-* Run - Executes the task immediately without waiting for the given schedule. Useful for testing. 
-
- Note that it is VERY IMPORTANT that scheduled tasks passes the `CancellationToken` down to other tasks that gets awaited inside a scheduled task. The Janitor uses the token to cancel the task when it is requested for stopping or deletion. 
-
-## Dependency Injection 
-
-Janitor follows much of the same pattern as AspNet minimal API's where we can inject dependencies directly into our handlers. For instance if we wanted to inject an `IDbConnection`into a scheduled task we can do this simply by providing the parameter to the delegate that represents our scheduled task. The services to be injected must be registered in `IServiceCollection` before invoking the task.
-
-```c#
-_janitor.Schedule(config =>
-	config
-        .WithName(TestTaskName)
-        .WithSchedule(new CronSchedule("0 14 * * 1"))
-        .WithScheduledTask(async (IDbConnection dbConnection, CancellationToken ct) => await SendEMailToValuedCustomers(ct))); 
-```
-
-> Note: Janitor will ALWAYS create a new container-scope before invoking the scheduled task.
-
-In addition to injecting registered services into a scheduled task there are some types that will always be available.
-
-* CancellationToken - Used to cancel scheduled tasks 
-
-* IServiceProvider - The root `IServiceProvider`
-
-* IServiceScope - The container scope that is created when executing the scheduled task
-
-  
-
- The same goes for state handlers. 
-
-```c#
-_janitor.Schedule(config =>
-	config
-        .WithName(TestTaskName)
-        .WithSchedule(new CronSchedule("0 14 * * 1"))
-        .WithStateHandler(async (string name, TaskState state, IDbConnection dbConnection) => {
-        	    
-        })          
-        .WithScheduledTask(async (IDbConnection dbConnection, CancellationToken ct) => await SendEMailToValuedCustomers())); 
-```
-
-
-
-## Handling state change
-
-State handlers are used to keep track of the current state for a given scheduled task. This can be useful for applications that monitor the state of scheduled tasks and we can use these handlers to react to state changes. 
+This schedule uses the [Cronos](https://github.com/HangfireIO/Cronos) library to follow a cron expression:
 
 ```csharp
-serviceCollection.AddJanitor((sp, config) =>
+public class CronSchedule(string cronExpression) : ISchedule
 {
-    config.Schedule("MyTask", async (cancellationToken) =>
-        Console.Out.WriteLineAsync("Hello from MyTask", cancellationToken)
-    , Schedule.At(DateTime.UtcNow.AddHours(1)))
-    .WithStateHandler(async (taskInfo, cancellationToken) => Console.WriteLine(taskInfo.State));  
-});
+    private readonly CronExpression _cronExpression = CronExpression.Parse(cronExpression);
+
+    public DateTime? GetNext(DateTime utcNow) => _cronExpression.GetNextOccurrence(utcNow);
+}
 ```
-State handlers with dependencies
+
+So if we wanted to execute `SendEmailToValuedCustomers` every Monday at 2 PM (UTC):
 
 ```csharp
-serviceCollection.AddJanitor((sp, config) =>
-{
-    config.Schedule("MyTask", async (cancellationToken) =>
-        Console.Out.WriteLineAsync("Hello from MyTask", cancellationToken)
-    , Schedule.At(DateTime.UtcNow.AddHours(1)))
-    .WithStateHandler<IDbConnection>(async (taskInfo, dbConnection, cancellationToken) => Console.WriteLine(taskInfo.State));  
-});
+janitor.Schedule(builder => builder
+    .WithName("SendEmails")
+    .WithSchedule(new CronSchedule("0 14 * * 1"))
+    .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
 ```
+
+> [crontab guru](https://crontab.guru/) is handy for building cron expressions.
+
+## Task management
+
+Tasks can be scheduled, stopped, started, paused, resumed, executed and deleted at any time, also while the janitor isn't running.
+
+| Operation      | Description |
+| -------------- | ----------- |
+| `Schedule`     | Schedules a new task. A task that has the same name is deleted and replaced by the new task. |
+| `Stop(name)`   | Stops a task. If the task is executing, its `CancellationToken` is cancelled. The task stays in the janitor and can be started again. |
+| `Start(name)`  | Starts a stopped task. |
+| `Pause(name)`  | Pauses a task. It keeps its schedule, but occurrences are skipped until it is resumed. An execution that is in progress runs to completion. |
+| `Resume(name)` | Resumes a paused task. |
+| `Delete(name)` | Deletes a task. If the task is executing, its `CancellationToken` is cancelled. |
+| `Run(name)`    | Executes a task right away and waits for it to complete. Exceptions thrown by the task are rethrown. The schedule isn't affected. Useful for testing. |
+
+The task returned by each operation completes when the operation has taken effect and the state handler has been invoked. For instance, `await janitor.Stop("SendEmails")` returns when the task has stopped, which means that an execution in progress has completed. Operations on a name that hasn't been scheduled throw a `KeyNotFoundException`.
+
+> Pass the `CancellationToken` on to everything that is awaited inside a scheduled task. The janitor uses it to cancel the task when it is stopped or deleted, or when the janitor stops. A task that ignores the token keeps Stop, Delete and the shutdown of the janitor waiting until it completes.
+
+Operations can also be called from inside a scheduled task or a state handler, for instance to let a task delete itself. To prevent deadlocks, these calls are queued and return right away without waiting for the operation to take effect.
+
+The janitor is an `IEnumerable<ScheduledTask>`, which makes it easy to show the state of each task:
+
+```csharp
+foreach (var task in janitor)
+{
+    Console.WriteLine($"{task.Name}: {task.State}, next occurrence: {task.NextOccurrence}");
+}
+```
+
+## Dependency injection
+
+Janitor follows the same pattern as ASP.NET Core minimal APIs: dependencies are injected by declaring them as parameters of the delegate. Janitor creates a new container scope for each execution, and services are resolved from that scope. They must be registered in the `IServiceCollection`.
+
+```csharp
+janitor.Schedule(builder => builder
+    .WithName("SendEmails")
+    .WithSchedule(new CronSchedule("0 14 * * 1"))
+    .WithScheduledTask(async (IDbConnection dbConnection, CancellationToken cancellationToken) =>
+    {
+        // Use the connection here...
+    }));
+```
+
+Besides registered services, a scheduled task can take the following parameters:
+
+* `CancellationToken` - Cancelled when the task is stopped or deleted, or when the janitor stops.
+* `IServiceScope` - The container scope that was created for the execution.
+* `IServiceProvider` - The service provider of that scope.
+
+The delegate can return `void`, `Task`, `Task<T>`, `ValueTask` or `ValueTask<T>`. `async void` delegates are rejected because they can't be awaited. The delegate is checked when the task is scheduled, and so are the name and schedule, which are required.
+
+## Handling state changes
+
+A state handler is invoked every time a task changes state. This is useful for applications that keep track of their tasks, for instance by storing the state in a database or reporting failures.
+
+```csharp
+janitor.Schedule(builder => builder
+    .WithName("SendEmails")
+    .WithSchedule(new CronSchedule("0 14 * * 1"))
+    .WithStateHandler(async (string name, TaskState state, Exception? exception, ITaskStatusStore statusStore) =>
+    {
+        await statusStore.Save(name, state, exception?.Message);
+    })
+    .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
+```
+
+A state handler can take the following parameters, in any order:
+
+* `string` - The name of the task.
+* `TaskState` - The new state.
+* `Exception` - The exception that caused the `Failed` state, otherwise `null`.
+* `IServiceScope` - The container scope that was created for the invocation.
+* Any service registered in the container, resolved from that scope.
+
+The handlers of a task are invoked one at a time, in the order the state changes happen. Exceptions thrown by a state handler are logged and otherwise ignored.
+
+These are the states a task can be in:
+
+| State               | Description |
+| ------------------- | ----------- |
+| `ScheduleRequested` | The task has been scheduled or started, and will follow its schedule when the janitor is running. |
+| `Scheduled`         | The task is waiting for its next occurrence. |
+| `Running`           | The task is executing. |
+| `Paused`            | The task is paused. Occurrences are skipped until it is resumed. |
+| `Failed`            | The most recent execution threw an exception. The task keeps its schedule and stays in this state until it executes again. |
+| `StopRequested`     | The task has been asked to stop, and is waiting for its execution to complete. |
+| `Stopped`           | The task has stopped. It can be started again. |
+| `DeleteRequested`   | The task has been asked to be deleted, and is waiting for its execution to complete. |
+| `Deleted`           | The task has been removed from the janitor. |
+
+A few typical sequences:
+
+* A recurring task: `ScheduleRequested` → `Scheduled` → `Running` → `Scheduled` → `Running` → ...
+* A failing execution: ... → `Running` → `Failed` → `Running` → `Scheduled` → ...
+* A task that is stopped and started again: ... → `StopRequested` → `Stopped` → `ScheduleRequested` → `Scheduled` → ...
+* A `RunOnceSchedule`: `ScheduleRequested` → `Scheduled` → `Running` → `Scheduled` → `DeleteRequested` → `Deleted`
 
 ## Hosting
 
-Janitor has no dependencies to any specific host meaning that it can be used in any kind of applications. The following example is just a simple console app with a generic host. Note that the generic host has no dependencies to AspNet although we would have the same pattern if this was an AspNet application. The following example shows how to create a generic host and schedule a task to be executed every 5 seconds. 
+Janitor doesn't depend on any specific host, so it can be used in any kind of application. The following example is a console app that uses the generic host and executes a task every 5 seconds. An ASP.NET Core application follows the same pattern.
 
 ```csharp
-var host = Host.CreateDefaultBuilder(Args.ToArray())
+var host = Host.CreateDefaultBuilder(args)
     .ConfigureServices(services =>
     {
-        services.AddJanitor((sp, config) =>
+        services.AddJanitor((sp, janitor) =>
         {
-            config.Schedule(builder =>
-            {
-                builder
-                    .WithName("MyTask")
-                    .WithSchedule(new TimeSpanSchedule(TimeSpan.FromSeconds(5)))
-                    .WithScheduledTask(async (CancellationToken ct) =>
-                    {
-                        await Task.Delay(100, ct);
-                        Console.WriteLine("Doing work");
-                    });
-            });
-        })
-        .AddHostedService<JanitorBackgroundService>();
-    }).Build();
-    
+            janitor.Schedule(builder => builder
+                .WithName("MyTask")
+                .WithSchedule(new TimeSpanSchedule(TimeSpan.FromSeconds(5)))
+                .WithScheduledTask(async (CancellationToken cancellationToken) =>
+                {
+                    await Task.Delay(100, cancellationToken);
+                    Console.WriteLine("Doing work");
+                }));
+        });
+        services.AddHostedService<JanitorBackgroundService>();
+    })
+    .Build();
+
 await host.RunAsync();
 ```
 
-The `JanitorBackgroundService` is just an implementation of [BackgroundService](https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.hosting.backgroundservice) 
+The `JanitorBackgroundService` is a [BackgroundService](https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.hosting.backgroundservice) that starts the janitor:
 
 ```csharp
-public class JanitorBackgroundService : BackgroundService
+public class JanitorBackgroundService(IJanitor janitor) : BackgroundService
 {
-    private readonly IJanitor _janitor;
-
-    public JanitorBackgroundService(IJanitor janitor)
-        => _janitor = janitor;
-
-    protected async override Task ExecuteAsync(CancellationToken stoppingToken)
-        => await _janitor.Start(stoppingToken);
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+        => janitor.Start(stoppingToken);
 }
 ```
 
+When the host shuts down, the janitor stops every task, cancelling the `CancellationToken` of tasks that are executing, and waits for them to complete. The host only waits for this as long as its shutdown timeout allows (`HostOptions.ShutdownTimeout`).
 
+## Testing
 
+`Run` executes a task right away, which makes it easy to test the task itself:
 
+```csharp
+await janitor.Run("SendEmails");
+```
 
+To test scheduling without waiting for real time to pass, register a `TimeProvider` in the container. The janitor uses it instead of the system clock. `FakeTimeProvider` from the [Microsoft.Extensions.TimeProvider.Testing](https://www.nuget.org/packages/Microsoft.Extensions.TimeProvider.Testing) package lets the test move time forward:
 
+```csharp
+var time = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+services.AddSingleton<TimeProvider>(time);
+services.AddJanitor();
 
+// Schedule a task and start the janitor...
 
+time.Advance(TimeSpan.FromMinutes(5));
+```
 
+Executions start in the background, so a test should wait for the effect it expects rather than assume that it has happened when `Advance` returns.
 
-> 
+## Logging
 
+Janitor logs through `ILogger<DefaultJanitor>`, using the `Janitor.DefaultJanitor` category. Failing tasks, state handlers and schedules are logged as errors. State changes and scheduling decisions are logged at the debug level.
 
+## Upgrading from 1.x
 
+Version 2 fixes a number of race conditions and makes the behaviour of each operation well defined, which comes with some breaking changes:
+
+* Janitor targets .NET 10.
+* The `Janitor` class, the default `IJanitor` implementation, has been renamed to `DefaultJanitor`, since a type with the same name as its namespace can't be referred to by its name outside of that namespace. Code that creates it directly needs to be updated, and so do log filters for the `Janitor.Janitor` category, which is now `Janitor.DefaultJanitor`.
+* Only `IJanitor` changes the state of a task. `ScheduledTask` exposes `Name`, `State` and `NextOccurrence`. Its other members, the constructors of `ScheduledTask` and `ScheduledTaskBuilder`, and `ScheduledTaskBuilder.Build` are no longer public.
+* `Stop`, `Delete` and the shutdown of the janitor wait for an execution in progress to complete.
+* Pausing an executing task lets the execution complete. The task becomes `Paused` afterwards.
+* `Run` waits for an execution in progress before it starts, and is cancelled when the task is stopped or deleted. When it completes, the task returns to the state it was in (or `Failed` if the execution threw), rather than always ending up `Scheduled`. Before, running a paused task resumed it.
+* Scheduling a task with the name of an existing task deletes the existing task. Before, the existing task kept running even though it could no longer be managed.
+* A schedule that returns a point in time that has passed deletes the task, as described above. Before, the task was executed immediately.
+* A schedule that throws an exception stops the task.
+* The name, schedule and delegate are validated when the task is scheduled.
+* `Start(CancellationToken)` throws an `InvalidOperationException` if the janitor is already running.
+* State handlers are also invoked with `ScheduleRequested` when a task is scheduled, and receive the new state rather than whatever the state is when the handler runs.
+* Scheduled tasks and state handlers don't inherit the `ExecutionContext` (`AsyncLocal` values, `Activity.Current`) of the code that scheduled or ran them.
