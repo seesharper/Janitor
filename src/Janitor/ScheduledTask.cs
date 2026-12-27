@@ -220,8 +220,9 @@ public sealed class ScheduledTask
     {
         _janitorRunning = true;
 
+        // While the janitor isn't running, a task that isn't executing is either 'ScheduleRequested' or 'Stopped'.
         // A task that is executing (a manual run) starts its schedule when the execution completes.
-        if (_enabled && !_executing && _state is TaskState.ScheduleRequested or TaskState.Stopped)
+        if (_enabled && !_executing)
         {
             if (_state == TaskState.Stopped)
             {

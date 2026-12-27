@@ -820,6 +820,22 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task ShouldNotStartTaskThatWasStoppedBeforeJanitorStarted()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        fixture.Schedule(TaskName, () => { }, stateHandler: _recorder.Handler);
+        var task = fixture.GetTask(TaskName);
+        await fixture.Janitor.Stop(TaskName);
+
+        fixture.StartJanitor();
+        await fixture.Janitor.Resume(TaskName); // Handled after the janitor has told the task that it has started.
+
+        task.State.Should().Be(TaskState.Stopped);
+        task.NextOccurrence.Should().BeNull();
+        _recorder.States.Should().Equal(TaskState.ScheduleRequested, TaskState.StopRequested, TaskState.Stopped);
+    }
+
+    [Fact]
     public async Task ShouldScheduleTaskWhenExecutionContextFlowIsSuppressed()
     {
         await using var fixture = new JanitorFixture(start: false);
