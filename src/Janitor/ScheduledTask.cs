@@ -25,7 +25,6 @@ public sealed class ScheduledTask
     // there are queued but not awaited, since they might otherwise end up waiting for themselves.
     private static readonly AsyncLocal<bool> s_insideCallback = new();
 
-    private readonly ISchedule _schedule;
     private readonly DelegateInvoker _taskInvoker;
     private readonly DelegateInvoker? _stateHandlerInvoker;
     private readonly IServiceScopeFactory _scopeFactory;
@@ -66,7 +65,7 @@ public sealed class ScheduledTask
         Action<ScheduledTask> onDeleted)
     {
         Name = name;
-        _schedule = schedule;
+        Schedule = schedule;
         _taskInvoker = taskInvoker;
         _stateHandlerInvoker = stateHandlerInvoker;
         _scopeFactory = scopeFactory;
@@ -98,6 +97,11 @@ public sealed class ScheduledTask
     /// Gets the name of the task.
     /// </summary>
     public string Name { get; }
+
+    /// <summary>
+    /// Gets the schedule that determines when the task is executed.
+    /// </summary>
+    public ISchedule Schedule { get; }
 
     /// <summary>
     /// Gets the current state of the task.
@@ -545,7 +549,7 @@ public sealed class ScheduledTask
         DateTime? next;
         try
         {
-            next = _schedule.GetNext(from);
+            next = Schedule.GetNext(from);
         }
         catch (Exception ex)
         {
