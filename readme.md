@@ -78,16 +78,7 @@ public class TimeSpanSchedule(TimeSpan interval) : ISchedule
 
 ### Cron expressions
 
-This schedule uses the [Cronos](https://github.com/HangfireIO/Cronos) library to follow a cron expression:
-
-```csharp
-public class CronSchedule(string cronExpression) : ISchedule
-{
-    private readonly CronExpression _cronExpression = CronExpression.Parse(cronExpression);
-
-    public DateTime? GetNext(DateTime utcNow) => _cronExpression.GetNextOccurrence(utcNow);
-}
-```
+Janitor comes with `CronSchedule`, which follows a cron expression. Expressions are parsed by the [Cronos](https://github.com/HangfireIO/Cronos) library. Both the standard format with five fields and a format with six fields, where the first field is seconds, are supported, as are macros such as `@daily`.
 
 So if we wanted to execute `SendEmailToValuedCustomers` every Monday at 2 PM (UTC):
 
@@ -97,6 +88,14 @@ janitor.Schedule(builder => builder
     .WithSchedule(new CronSchedule("0 14 * * 1"))
     .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
 ```
+
+Expressions are evaluated in UTC unless you pass a time zone. In a time zone with daylight saving time, this executes at 2 PM local time all year:
+
+```csharp
+new CronSchedule("0 14 * * 1", TimeZoneInfo.FindSystemTimeZoneById("Europe/Oslo"))
+```
+
+An invalid expression throws a `FormatException` when the schedule is created.
 
 > [crontab guru](https://crontab.guru/) is handy for building cron expressions.
 
@@ -120,12 +119,13 @@ The task returned by each operation completes when the operation has taken effec
 
 Operations can also be called from inside a scheduled task or a state handler, for instance to let a task delete itself. To prevent deadlocks, these calls are queued and return right away without waiting for the operation to take effect.
 
-The janitor is an `IEnumerable<ScheduledTask>`, which makes it easy to show the state of each task:
+The janitor is an `IEnumerable<ScheduledTask>`, which makes it easy to show the state of each task. `Schedule` is the schedule the task was created with:
 
 ```csharp
 foreach (var task in janitor)
 {
-    Console.WriteLine($"{task.Name}: {task.State}, next occurrence: {task.NextOccurrence}");
+    var cron = task.Schedule is CronSchedule cronSchedule ? cronSchedule.Expression : "-";
+    Console.WriteLine($"{task.Name} ({cron}): {task.State}, next occurrence: {task.NextOccurrence}");
 }
 ```
 
@@ -266,8 +266,9 @@ Janitor logs through `ILogger<DefaultJanitor>`, using the `Janitor.DefaultJanito
 Version 2 fixes a number of race conditions and makes the behaviour of each operation well defined, which comes with some breaking changes:
 
 * Janitor targets .NET 10.
+* Janitor comes with `CronSchedule`. If you have written a schedule class with that name, delete it in favour of the built-in one, or rename it. If both namespaces are imported, the name is ambiguous.
 * The `Janitor` class, the default `IJanitor` implementation, has been renamed to `DefaultJanitor`, since a type with the same name as its namespace can't be referred to by its name outside of that namespace. Code that creates it directly needs to be updated, and so do log filters for the `Janitor.Janitor` category, which is now `Janitor.DefaultJanitor`.
-* Only `IJanitor` changes the state of a task. `ScheduledTask` exposes `Name`, `State` and `NextOccurrence`. Its other members, the constructors of `ScheduledTask` and `ScheduledTaskBuilder`, and `ScheduledTaskBuilder.Build` are no longer public.
+* Only `IJanitor` changes the state of a task. `ScheduledTask` exposes `Name`, `Schedule`, `State` and `NextOccurrence`. Its other members, the constructors of `ScheduledTask` and `ScheduledTaskBuilder`, and `ScheduledTaskBuilder.Build` are no longer public.
 * `Stop`, `Delete` and the shutdown of the janitor wait for an execution in progress to complete.
 * Pausing an executing task lets the execution complete. The task becomes `Paused` afterwards.
 * `Run` waits for an execution in progress before it starts, and is cancelled when the task is stopped or deleted. When it completes, the task returns to the state it was in (or `Failed` if the execution threw), rather than always ending up `Scheduled`. Before, running a paused task resumed it.
