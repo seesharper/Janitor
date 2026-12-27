@@ -64,6 +64,12 @@ public sealed class JanitorFixture : IAsyncDisposable
         await _janitorRun!.WaitAsync(Timeout);
     }
 
+    /// <summary>
+    /// Adds a logging provider, in addition to the one that collects log entries.
+    /// </summary>
+    public static Action<IServiceCollection> WithLoggerProvider(ILoggerProvider provider)
+        => services => services.AddLogging(builder => builder.AddProvider(provider));
+
     public IJanitor Schedule(string name, Delegate task, ISchedule? schedule = null, Delegate? stateHandler = null)
         => Janitor.Schedule(builder =>
         {
@@ -156,6 +162,31 @@ public sealed class StateRecorder
     }
 
     public Task WaitForCount(int count) => Wait.Until(() => _entries.Count >= count, $"{count} state changes (got {string.Join(", ", States)})");
+}
+
+/// <summary>
+/// A clock that can be turned back, which <see cref="FakeTimeProvider"/> doesn't allow. Timers are driven by <see cref="Time"/>.
+/// </summary>
+public sealed class AdjustableTimeProvider(FakeTimeProvider time) : TimeProvider
+{
+    private long _offsetTicks;
+
+    public FakeTimeProvider Time { get; } = time;
+
+    public TimeSpan Offset
+    {
+        get => TimeSpan.FromTicks(Interlocked.Read(ref _offsetTicks));
+        set => Interlocked.Exchange(ref _offsetTicks, value.Ticks);
+    }
+
+    public override long TimestampFrequency => Time.TimestampFrequency;
+
+    public override DateTimeOffset GetUtcNow() => Time.GetUtcNow() + Offset;
+
+    public override long GetTimestamp() => Time.GetTimestamp();
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        => Time.CreateTimer(callback, state, dueTime, period);
 }
 
 public sealed class IntervalSchedule(TimeSpan interval) : ISchedule

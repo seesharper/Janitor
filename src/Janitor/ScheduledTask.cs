@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -130,24 +131,24 @@ public sealed class ScheduledTask
     /// <summary>
     /// Tells the task that the janitor is stopping. Completes when the task has stopped.
     /// </summary>
-    internal Task ShutdownAsync() => Send(Operation.Shutdown);
+    internal Task ShutdownAsync() => Send(Operation.Shutdown, static (task, reply) => task.OnShutdown(reply));
 
-    internal Task StartAsync() => Send(Operation.Start);
+    internal Task StartAsync() => Send(Operation.Start, static (task, reply) => task.OnStart(reply));
 
-    internal Task StopAsync() => Send(Operation.Stop);
+    internal Task StopAsync() => Send(Operation.Stop, static (task, reply) => task.OnStop(reply));
 
-    internal Task DeleteAsync() => Send(Operation.Delete);
+    internal Task DeleteAsync() => Send(Operation.Delete, static (task, reply) => task.OnDelete(reply));
 
-    internal Task PauseAsync() => Send(Operation.Pause);
+    internal Task PauseAsync() => Send(Operation.Pause, static (task, reply) => task.OnPause(reply));
 
-    internal Task ResumeAsync() => Send(Operation.Resume);
+    internal Task ResumeAsync() => Send(Operation.Resume, static (task, reply) => task.OnResume(reply));
 
-    internal Task RunAsync() => Send(Operation.Run);
+    internal Task RunAsync() => Send(Operation.Run, static (task, reply) => task.OnRun(reply));
 
-    private Task Send(Operation operation)
+    private Task Send(Operation operation, Action<ScheduledTask, TaskCompletionSource> handler)
     {
         var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_commands.Writer.TryWrite(new OperationCommand(operation, reply)))
+        if (!_commands.Writer.TryWrite(new OperationCommand(operation, handler, reply)))
         {
             ReplyForDeletedTask(operation, reply);
         }
@@ -183,25 +184,14 @@ public sealed class ScheduledTask
     {
         await foreach (var command in _commands.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            try
-            {
-                Handle(command);
-            }
-            catch (Exception ex)
-            {
-                // Not expected. Keep the loop alive so that the task can still be controlled.
-                Log.UnexpectedError(_logger, ex, Name);
-                (command as OperationCommand)?.Reply.TrySetException(ex);
-            }
-
+            HandleSafely(command);
             if (_state == TaskState.Deleted)
             {
                 break;
             }
         }
 
-        // Answer anything that was sent after the task was deleted.
-        _commands.Writer.TryComplete();
+        // Answer commands that were sent before the task was deleted, but not handled yet.
         while (_commands.Reader.TryRead(out var command))
         {
             if (command is OperationCommand operationCommand)
@@ -211,40 +201,18 @@ public sealed class ScheduledTask
         }
     }
 
-    private void Handle(Command command)
+    [ExcludeFromCodeCoverage(Justification = "The catch block is only reached if there is a bug in the command handling.")]
+    private void HandleSafely(Command command)
     {
-        switch (command)
+        try
         {
-            case ActivateCommand:
-                OnActivate();
-                break;
-            case DueCommand due:
-                OnDue(due.Generation);
-                break;
-            case ExecutionCompletedCommand completed:
-                OnExecutionCompleted(completed);
-                break;
-            case OperationCommand { Operation: Operation.Start } start:
-                OnStart(start.Reply);
-                break;
-            case OperationCommand { Operation: Operation.Stop } stop:
-                OnStop(stop.Reply);
-                break;
-            case OperationCommand { Operation: Operation.Delete } delete:
-                OnDelete(delete.Reply);
-                break;
-            case OperationCommand { Operation: Operation.Pause } pause:
-                OnPause(pause.Reply);
-                break;
-            case OperationCommand { Operation: Operation.Resume } resume:
-                OnResume(resume.Reply);
-                break;
-            case OperationCommand { Operation: Operation.Run } run:
-                OnRun(run.Reply);
-                break;
-            case OperationCommand { Operation: Operation.Shutdown } shutdown:
-                OnShutdown(shutdown.Reply);
-                break;
+            command.HandleBy(this);
+        }
+        catch (Exception ex)
+        {
+            // Keep the loop alive so that the task can still be controlled.
+            Log.UnexpectedError(_logger, ex, Name);
+            (command as OperationCommand)?.Reply.TrySetException(ex);
         }
     }
 
@@ -419,6 +387,7 @@ public sealed class ScheduledTask
         else if (_executing)
         {
             // A manual run is in progress. Execute this occurrence as soon as it has completed.
+            Log.OccurrenceDueDuringExecution(_logger, Name, _pendingOccurrence);
             _occurrenceDueDuringExecution = true;
         }
         else
@@ -531,6 +500,9 @@ public sealed class ScheduledTask
         if (_state == TaskState.DeleteRequested)
         {
             _onDeleted(this);
+
+            // Commands sent from now on are answered by Send. Those already queued are answered by ProcessCommandsAsync.
+            _commands.Writer.TryComplete();
             TransitionTo(TaskState.Deleted);
             var error = new InvalidOperationException($"The task '{Name}' has been deleted.");
             while (_queuedRuns.TryDequeue(out var queuedRun))
@@ -594,15 +566,15 @@ public sealed class ScheduledTask
 
         // A schedule is finished when it returns null, a point in time that has passed, or an
         // occurrence that isn't after the previous one.
-        if (next is null || next < now || next <= _lastOccurrence)
+        if (next is not { } due || due < now || due <= _lastOccurrence)
         {
             Log.NoMoreOccurrences(_logger, Name);
             RequestStopOrDelete(TaskState.DeleteRequested, reply: null);
             return;
         }
 
-        StartWaiting(next.Value);
-        Log.OccurrenceScheduled(_logger, Name, next.Value, next.Value - now);
+        StartWaiting(due);
+        Log.OccurrenceScheduled(_logger, Name, due, due - now);
     }
 
     private void StartWaiting(DateTime dueUtc)
@@ -709,35 +681,69 @@ public sealed class ScheduledTask
     private Task TransitionTo(TaskState newState, Exception? exception = null)
     {
         var currentState = _state;
-        if (!IsValidTransition(currentState, newState))
-        {
-            throw new InvalidOperationException($"Invalid state transition from '{currentState}' to '{newState}' for task '{Name}'.");
-        }
-
+        EnsureValidTransition(currentState, newState);
         _state = newState;
         Log.StateChanged(_logger, Name, currentState, newState);
         return EnqueueNotification(newState, exception);
     }
 
+    [ExcludeFromCodeCoverage(Justification = "The exception is only thrown if there is a bug in the state handling.")]
+    private void EnsureValidTransition(TaskState from, TaskState to)
+    {
+        if (!s_validTransitions.Contains((from, to)))
+        {
+            throw new InvalidOperationException($"Invalid state transition from '{from}' to '{to}' for task '{Name}'.");
+        }
+    }
+
     /// <summary>
     /// The state changes a task can go through. Anything else is a bug.
     /// </summary>
-    private static bool IsValidTransition(TaskState from, TaskState to) => to switch
-    {
-        TaskState.ScheduleRequested => from is TaskState.Stopped
-            or TaskState.Running or TaskState.Failed, // A manual run of a task that isn't scheduled has completed.
-        TaskState.Scheduled => from is TaskState.ScheduleRequested or TaskState.Paused or TaskState.Running,
-        TaskState.Paused => from is TaskState.ScheduleRequested or TaskState.Scheduled or TaskState.Running or TaskState.Failed,
-        TaskState.Running => from is TaskState.ScheduleRequested or TaskState.Scheduled or TaskState.Paused or TaskState.Failed or TaskState.Stopped,
-        TaskState.Failed => from is TaskState.Running
-            or TaskState.Scheduled or TaskState.Paused or TaskState.Failed, // The schedule threw an exception.
-        TaskState.StopRequested => from is TaskState.ScheduleRequested or TaskState.Scheduled or TaskState.Paused or TaskState.Running or TaskState.Failed,
-        TaskState.Stopped => from is TaskState.StopRequested
-            or TaskState.Running or TaskState.Failed, // A manual run of a stopped task has completed.
-        TaskState.DeleteRequested => from is not (TaskState.DeleteRequested or TaskState.Deleted),
-        TaskState.Deleted => from is TaskState.DeleteRequested,
-        _ => false,
-    };
+    private static readonly HashSet<(TaskState From, TaskState To)> s_validTransitions =
+    [
+        (TaskState.ScheduleRequested, TaskState.Scheduled),
+        (TaskState.ScheduleRequested, TaskState.Paused),
+        (TaskState.ScheduleRequested, TaskState.Running),
+        (TaskState.ScheduleRequested, TaskState.StopRequested),
+        (TaskState.ScheduleRequested, TaskState.DeleteRequested),
+
+        (TaskState.Scheduled, TaskState.Running),
+        (TaskState.Scheduled, TaskState.Paused),
+        (TaskState.Scheduled, TaskState.Failed), // The schedule threw an exception.
+        (TaskState.Scheduled, TaskState.StopRequested),
+        (TaskState.Scheduled, TaskState.DeleteRequested),
+
+        (TaskState.Paused, TaskState.Scheduled),
+        (TaskState.Paused, TaskState.Running),
+        (TaskState.Paused, TaskState.Failed), // The schedule threw an exception.
+        (TaskState.Paused, TaskState.StopRequested),
+        (TaskState.Paused, TaskState.DeleteRequested),
+
+        (TaskState.Running, TaskState.Scheduled),
+        (TaskState.Running, TaskState.Paused),
+        (TaskState.Running, TaskState.Failed),
+        (TaskState.Running, TaskState.StopRequested),
+        (TaskState.Running, TaskState.DeleteRequested),
+        (TaskState.Running, TaskState.ScheduleRequested), // A manual run of a task that isn't scheduled has completed.
+        (TaskState.Running, TaskState.Stopped), // A manual run of a stopped task has completed.
+
+        (TaskState.Failed, TaskState.Running),
+        (TaskState.Failed, TaskState.Paused),
+        (TaskState.Failed, TaskState.Failed), // The schedule threw an exception.
+        (TaskState.Failed, TaskState.StopRequested),
+        (TaskState.Failed, TaskState.DeleteRequested),
+        (TaskState.Failed, TaskState.ScheduleRequested), // A manual run of a task that isn't scheduled has completed.
+        (TaskState.Failed, TaskState.Stopped), // A manual run of a stopped task has completed.
+
+        (TaskState.StopRequested, TaskState.Stopped),
+        (TaskState.StopRequested, TaskState.DeleteRequested),
+
+        (TaskState.Stopped, TaskState.ScheduleRequested),
+        (TaskState.Stopped, TaskState.Running),
+        (TaskState.Stopped, TaskState.DeleteRequested),
+
+        (TaskState.DeleteRequested, TaskState.Deleted),
+    ];
 
     private Task EnqueueNotification(TaskState state, Exception? exception)
     {
@@ -809,13 +815,34 @@ public sealed class ScheduledTask
         }
     }
 
-    private abstract record Command;
+    /// <summary>
+    /// A message for the command loop. Each command invokes its own handler.
+    /// </summary>
+    private abstract record Command
+    {
+        public abstract void HandleBy(ScheduledTask task);
+    }
 
-    private sealed record ActivateCommand : Command;
+    private sealed record ActivateCommand : Command
+    {
+        public override void HandleBy(ScheduledTask task) => task.OnActivate();
+    }
 
-    private sealed record OperationCommand(Operation Operation, TaskCompletionSource Reply) : Command;
+    /// <summary>
+    /// An operation requested through the janitor. Completing the reply completes the caller's task.
+    /// </summary>
+    private sealed record OperationCommand(Operation Operation, Action<ScheduledTask, TaskCompletionSource> Handler, TaskCompletionSource Reply) : Command
+    {
+        public override void HandleBy(ScheduledTask task) => Handler(task, Reply);
+    }
 
-    private sealed record DueCommand(long Generation) : Command;
+    private sealed record DueCommand(long Generation) : Command
+    {
+        public override void HandleBy(ScheduledTask task) => task.OnDue(Generation);
+    }
 
-    private sealed record ExecutionCompletedCommand(Exception? Error, bool Canceled, TaskCompletionSource? RunReply) : Command;
+    private sealed record ExecutionCompletedCommand(Exception? Error, bool Canceled, TaskCompletionSource? RunReply) : Command
+    {
+        public override void HandleBy(ScheduledTask task) => task.OnExecutionCompleted(this);
+    }
 }

@@ -48,4 +48,7 @@ internal static partial class Log
 
     [LoggerMessage(EventId = 14, Level = LogLevel.Critical, Message = "Unexpected error while handling a command for task '{TaskName}'.")]
     public static partial void UnexpectedError(ILogger logger, Exception exception, string taskName);
+
+    [LoggerMessage(EventId = 15, Level = LogLevel.Debug, Message = "The occurrence at {Occurrence} (UTC) for task '{TaskName}' is due while the task is executing. It will execute when the current execution has completed.")]
+    public static partial void OccurrenceDueDuringExecution(ILogger logger, string taskName, DateTime occurrence);
 }

@@ -13,7 +13,7 @@ public class DefaultJanitor : IJanitor
     private readonly ConcurrentDictionary<string, ScheduledTask> _scheduledTasks = new();
     private readonly Lock _sync = new();
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly ILogger<DefaultJanitor> _logger;
+    private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
     private Status _status;
 
@@ -41,7 +41,7 @@ public class DefaultJanitor : IJanitor
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(timeProvider);
         _scopeFactory = serviceProvider.GetRequiredService<IServiceScopeFactory>();
-        _logger = logger;
+        _logger = new SafeLogger(logger);
         _timeProvider = timeProvider;
     }
 
@@ -69,44 +69,41 @@ public class DefaultJanitor : IJanitor
             }
 
             _status = Status.Running;
-            var tasks = _scheduledTasks.Values;
-            foreach (var task in tasks)
+            var tasksToActivate = _scheduledTasks.Values;
+            foreach (var task in tasksToActivate)
             {
                 task.Activate();
             }
 
-            taskCount = tasks.Count;
+            taskCount = tasksToActivate.Count;
         }
 
         Log.JanitorStarted(_logger, taskCount);
 
-        try
+        // Continues on the thread pool when the token is cancelled, rather than inside the caller's call to Cancel.
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellationToken.Register(static state => ((TaskCompletionSource)state!).TrySetResult(), stopped))
         {
-            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using (cancellationToken.Register(static state => ((TaskCompletionSource)state!).TrySetResult(), stopped))
-            {
-                await stopped.Task.ConfigureAwait(false);
-            }
+            await stopped.Task.ConfigureAwait(false);
         }
-        finally
+
+        ICollection<ScheduledTask> tasks;
+        lock (_sync)
         {
-            ICollection<ScheduledTask> tasks;
-            lock (_sync)
-            {
-                _status = Status.Stopping;
-                tasks = _scheduledTasks.Values;
-            }
-
-            Log.JanitorStopping(_logger, tasks.Count);
-            await Task.WhenAll(tasks.Select(task => task.ShutdownAsync())).ConfigureAwait(false);
-
-            lock (_sync)
-            {
-                _status = Status.Idle;
-            }
-
-            Log.JanitorStopped(_logger);
+            _status = Status.Stopping;
+            tasks = _scheduledTasks.Values;
         }
+
+        var shutdowns = tasks.Select(task => task.ShutdownAsync()).ToArray();
+        Log.JanitorStopping(_logger, tasks.Count);
+        await Task.WhenAll(shutdowns).ConfigureAwait(false);
+
+        lock (_sync)
+        {
+            _status = Status.Idle;
+        }
+
+        Log.JanitorStopped(_logger);
     }
 
     /// <inheritdoc />

@@ -1,6 +1,5 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Janitor;
@@ -67,19 +66,15 @@ internal sealed class DelegateInvoker
             arguments[i] = _argumentResolvers[i](context);
         }
 
-        object? result;
         try
         {
-            result = _delegate.DynamicInvoke(arguments);
+            return _toTask(_delegate.DynamicInvoke(arguments));
         }
         catch (TargetInvocationException ex) when (ex.InnerException is not null)
         {
             // Surface the exception thrown by the delegate rather than the reflection wrapper.
-            ExceptionDispatchInfo.Throw(ex.InnerException);
-            throw;
+            return Task.FromException(ex.InnerException);
         }
-
-        return _toTask(result);
     }
 
     private static DelegateInvoker Create(Delegate handler, string parameterName, Func<Type, Func<InvocationContext, object?>?> resolveWellKnownType)

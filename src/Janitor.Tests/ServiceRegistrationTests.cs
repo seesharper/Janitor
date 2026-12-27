@@ -1,5 +1,6 @@
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Janitor.Tests;
@@ -63,5 +64,21 @@ public class ServiceRegistrationTests
         janitor.Single().NextOccurrence.Should().Be(new DateTime(2030, 6, 1, 1, 0, 0, DateTimeKind.Utc));
         await cts.CancelAsync();
         await run.WaitAsync(JanitorFixture.Timeout);
+    }
+
+    [Fact]
+    public async Task ShouldCreateJanitorWithoutRegisteringIt()
+    {
+        await using var serviceProvider = new ServiceCollection().BuildServiceProvider();
+        var janitor = new DefaultJanitor(serviceProvider, NullLogger<DefaultJanitor>.Instance);
+        var executed = false;
+        janitor.Schedule(builder => builder
+            .WithName("Task")
+            .WithSchedule(new IntervalSchedule(TimeSpan.FromHours(1)))
+            .WithScheduledTask(() => { executed = true; }));
+
+        await janitor.Run("Task");
+
+        executed.Should().BeTrue();
     }
 }
