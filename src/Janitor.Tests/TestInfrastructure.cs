@@ -189,11 +189,6 @@ public sealed class AdjustableTimeProvider(FakeTimeProvider time) : TimeProvider
         => Time.CreateTimer(callback, state, dueTime, period);
 }
 
-public sealed class IntervalSchedule(TimeSpan interval) : ISchedule
-{
-    public DateTime? GetNext(DateTime utcNow) => utcNow + interval;
-}
-
 public sealed class FixedSchedule(DateTime? next) : ISchedule
 {
     public DateTime? GetNext(DateTime utcNow) => next;
