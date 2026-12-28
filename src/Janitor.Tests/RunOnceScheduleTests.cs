@@ -17,8 +17,10 @@ public class RunOnceScheduleTests
 
         var next = schedule.GetNext(RunAtUtc.AddMinutes(-1));
 
+        schedule.RunAtUtc.Should().Be(RunAtUtc);
+        schedule.RunAtUtc.Kind.Should().Be(DateTimeKind.Utc);
         next.Should().Be(RunAtUtc);
-        next!.Value.Kind.Should().NotBe(DateTimeKind.Local);
+        next!.Value.Kind.Should().Be(DateTimeKind.Utc);
         schedule.GetNext(RunAtUtc).Should().Be(RunAtUtc);
         schedule.GetNext(RunAtUtc.AddTicks(1)).Should().BeNull();
     }

@@ -50,7 +50,7 @@ A schedule decides when a task is executed. Janitor comes with three schedules, 
 | `WithIntervalSchedule(TimeSpan.FromMinutes(5))` | `IntervalSchedule` | At a fixed interval |
 | `WithRunOnceSchedule(DateTime.UtcNow.AddHours(1))` | `RunOnceSchedule` | Once, at the given point in time |
 
-Any other schedule can be used by implementing `ISchedule` and passing it to `WithSchedule`. The janitor asks the schedule for the next point in time (UTC) at which the task should be executed:
+Any other schedule can be used by implementing `ISchedule` and passing it to `WithSchedule` (see [Custom schedules](#custom-schedules)). The janitor asks the schedule for the next point in time (UTC) at which the task should be executed:
 
 ```csharp
 public interface ISchedule
@@ -75,7 +75,7 @@ Executions of a task never overlap. The next occurrence is calculated when the c
 
 ### Fixed interval
 
-`WithIntervalSchedule` executes a task at a fixed interval. The first execution is one interval after the task starts, and after that the interval is measured from when the previous execution completed.
+`WithIntervalSchedule` executes a task at a fixed interval. The first execution is one interval after the task starts, and after that the interval is measured from when the previous scheduled execution completed. Executing the task with `Run` doesn't affect the schedule: an occurrence that becomes due while `Run` is executing the task executes as soon as that execution has completed.
 
 ### Cron expressions
 
@@ -99,6 +99,27 @@ Expressions are evaluated in UTC unless you pass a time zone. In a time zone wit
 An invalid expression throws a `FormatException` when the task is scheduled.
 
 > [crontab guru](https://crontab.guru/) is handy for building cron expressions.
+
+### Custom schedules
+
+This schedule executes a task at each of the given points in time. After the last one, it returns `null`, which deletes the task:
+
+```csharp
+public class FixedTimesSchedule(params DateTime[] utcTimes) : ISchedule
+{
+    public DateTime? GetNext(DateTime utcNow)
+        => utcTimes.Where(time => time > utcNow).Select(time => (DateTime?)time).Min();
+}
+```
+
+Custom schedules are passed to `WithSchedule`:
+
+```csharp
+janitor.Schedule(builder => builder
+    .WithName("Reminders")
+    .WithSchedule(new FixedTimesSchedule(firstReminderUtc, secondReminderUtc))
+    .WithScheduledTask((CancellationToken cancellationToken) => SendReminder(cancellationToken)));
+```
 
 ## Task management
 

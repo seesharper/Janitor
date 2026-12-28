@@ -52,9 +52,14 @@ public sealed class ScheduledTaskBuilder
     /// Executes the task according to a cron expression. Short for
     /// <c>WithSchedule(new CronSchedule(expression, timeZone))</c>.
     /// </summary>
-    /// <param name="expression">The cron expression. It has five fields, or six fields when the first field is seconds.</param>
+    /// <param name="expression">
+    /// The cron expression. It has five fields, or six fields when the first field is seconds. Macros such as
+    /// <c>@daily</c> are also supported.
+    /// </param>
     /// <param name="timeZone">The time zone the expression is evaluated in. Defaults to UTC.</param>
     /// <returns>The builder, for chaining.</returns>
+    /// <exception cref="ArgumentNullException">The expression is null.</exception>
+    /// <exception cref="ArgumentException">The expression is empty or consists only of white space.</exception>
     /// <exception cref="FormatException">The expression isn't a valid cron expression.</exception>
     /// <seealso cref="CronSchedule"/>
     public ScheduledTaskBuilder WithCronSchedule(string expression, TimeZoneInfo? timeZone = null)
@@ -63,7 +68,10 @@ public sealed class ScheduledTaskBuilder
     /// <summary>
     /// Executes the task at a fixed interval. Short for <c>WithSchedule(new IntervalSchedule(interval))</c>.
     /// </summary>
-    /// <param name="interval">The time between executions, measured from when the previous execution completed.</param>
+    /// <param name="interval">
+    /// The time between executions, measured from when the previous scheduled execution completed. Executing the task
+    /// with <see cref="IJanitor.Run(string)"/> doesn't affect the schedule.
+    /// </param>
     /// <returns>The builder, for chaining.</returns>
     /// <exception cref="ArgumentOutOfRangeException">The interval is zero or negative.</exception>
     /// <seealso cref="IntervalSchedule"/>

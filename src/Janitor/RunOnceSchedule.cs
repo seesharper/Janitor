@@ -9,8 +9,6 @@ namespace Janitor;
 /// </remarks>
 public class RunOnceSchedule : ISchedule
 {
-    private readonly DateTime _runAtUtc;
-
     /// <summary>
     /// Initializes a new instance of the <see cref="RunOnceSchedule"/> class.
     /// </summary>
@@ -19,8 +17,18 @@ public class RunOnceSchedule : ISchedule
     /// <see cref="DateTimeKind.Unspecified"/> are treated as UTC.
     /// </param>
     public RunOnceSchedule(DateTime runAtUtc)
-        => _runAtUtc = runAtUtc.Kind == DateTimeKind.Local ? runAtUtc.ToUniversalTime() : runAtUtc;
+        => RunAtUtc = runAtUtc.Kind switch
+        {
+            DateTimeKind.Local => runAtUtc.ToUniversalTime(),
+            DateTimeKind.Unspecified => DateTime.SpecifyKind(runAtUtc, DateTimeKind.Utc),
+            _ => runAtUtc,
+        };
+
+    /// <summary>
+    /// Gets the point in time (UTC) at which the task executes.
+    /// </summary>
+    public DateTime RunAtUtc { get; }
 
     /// <inheritdoc />
-    public DateTime? GetNext(DateTime utcNow) => _runAtUtc < utcNow ? null : _runAtUtc;
+    public DateTime? GetNext(DateTime utcNow) => RunAtUtc < utcNow ? null : RunAtUtc;
 }

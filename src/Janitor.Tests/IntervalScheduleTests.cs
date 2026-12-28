@@ -25,6 +25,31 @@ public class IntervalScheduleTests
     }
 
     [Fact]
+    public void ShouldReturnLatestPointInTimeWhenIntervalIsTooLongToRepresent()
+    {
+        var schedule = new IntervalSchedule(TimeSpan.MaxValue);
+
+        var next = schedule.GetNext(new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc));
+
+        next.Should().Be(DateTime.MaxValue);
+        next!.Value.Kind.Should().Be(DateTimeKind.Utc);
+    }
+
+    [Fact]
+    public async Task ShouldNeverExecuteTaskWhenIntervalIsTooLongToRepresent()
+    {
+        await using var fixture = new JanitorFixture();
+        var counter = new Counter();
+
+        fixture.Schedule("Never", () => counter.Increment(), new IntervalSchedule(TimeSpan.MaxValue));
+
+        var task = fixture.GetTask("Never");
+        await Wait.Until(() => task.NextOccurrence == DateTime.MaxValue, $"the next occurrence to be {DateTime.MaxValue} (it is {task.NextOccurrence})");
+        task.State.Should().Be(TaskState.Scheduled);
+        counter.Count.Should().Be(0);
+    }
+
+    [Fact]
     public async Task ShouldMeasureIntervalFromWhenExecutionCompleted()
     {
         await using var fixture = new JanitorFixture();
