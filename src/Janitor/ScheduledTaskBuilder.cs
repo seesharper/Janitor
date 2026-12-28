@@ -9,12 +9,13 @@ namespace Janitor;
 /// <remarks>
 /// A name, a schedule and a delegate to execute are required. The schedule is set with <see cref="WithSchedule(ISchedule)"/>,
 /// or with <see cref="WithCronSchedule(string, TimeZoneInfo?)"/>, <see cref="WithIntervalSchedule(TimeSpan)"/> or
-/// <see cref="WithRunOnceSchedule(DateTime)"/> for the schedules that come with Janitor. <see cref="WithStateHandler(Delegate)"/>
-/// is optional.
+/// <see cref="WithRunOnceSchedule(DateTime)"/> for the schedules that come with Janitor. <see cref="WithCategory(string)"/>
+/// and <see cref="WithStateHandler(Delegate)"/> are optional.
 /// </remarks>
 public sealed class ScheduledTaskBuilder
 {
     private string? _name;
+    private string _category = ScheduledTask.DefaultCategory;
     private ISchedule? _schedule;
     private DelegateInvoker? _taskInvoker;
     private DelegateInvoker? _stateHandlerInvoker;
@@ -33,6 +34,23 @@ public sealed class ScheduledTaskBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         _name = name;
+        return this;
+    }
+
+    /// <summary>
+    /// Places the task in a category, for instance to group tasks when listing them. A task that isn't given a
+    /// category belongs to <see cref="ScheduledTask.DefaultCategory"/>.
+    /// </summary>
+    /// <remarks>
+    /// The category doesn't identify the task. Task names are unique across categories, so scheduling a task with the
+    /// name of an existing task replaces it, also when the existing task is in another category.
+    /// </remarks>
+    /// <param name="category">The category of the task.</param>
+    /// <returns>The builder, for chaining.</returns>
+    public ScheduledTaskBuilder WithCategory(string category)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(category);
+        _category = category;
         return this;
     }
 
@@ -153,6 +171,6 @@ public sealed class ScheduledTaskBuilder
             throw new InvalidOperationException($"The task '{_name}' must have something to execute. Call {nameof(WithScheduledTask)} when scheduling the task.");
         }
 
-        return new ScheduledTask(_name, _schedule, _taskInvoker, _stateHandlerInvoker, scopeFactory, timeProvider, logger, onDeleted);
+        return new ScheduledTask(_name, _category, _schedule, _taskInvoker, _stateHandlerInvoker, scopeFactory, timeProvider, logger, onDeleted);
     }
 }

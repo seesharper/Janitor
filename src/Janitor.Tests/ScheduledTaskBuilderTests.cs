@@ -49,6 +49,58 @@ public class ScheduledTaskBuilderTests
     }
 
     [Fact]
+    public async Task ShouldPlaceTaskInDefaultCategoryWhenNoCategoryIsGiven()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+
+        fixture.Janitor.Schedule(builder => builder.WithName("Task").WithIntervalSchedule(TimeSpan.FromMinutes(1)).WithScheduledTask(() => { }));
+
+        fixture.GetTask("Task").Category.Should().Be("Default").And.Be(ScheduledTask.DefaultCategory);
+    }
+
+    [Fact]
+    public async Task ShouldIncludeCategoryWhenEnumeratingTasks()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+
+        fixture.Janitor
+            .Schedule(builder => builder.WithName("SendEmails").WithCategory("Notifications").WithIntervalSchedule(TimeSpan.FromMinutes(1)).WithScheduledTask(() => { }))
+            .Schedule(builder => builder.WithName("SendSms").WithCategory("Notifications").WithIntervalSchedule(TimeSpan.FromMinutes(1)).WithScheduledTask(() => { }))
+            .Schedule(builder => builder.WithName("CleanUp").WithIntervalSchedule(TimeSpan.FromMinutes(1)).WithScheduledTask(() => { }));
+
+        var tasksByCategory = fixture.Janitor.GroupBy(task => task.Category).ToDictionary(category => category.Key, category => category.Select(task => task.Name).Order().ToArray());
+        tasksByCategory.Should().BeEquivalentTo(new Dictionary<string, string[]>
+        {
+            ["Notifications"] = ["SendEmails", "SendSms"],
+            [ScheduledTask.DefaultCategory] = ["CleanUp"],
+        });
+    }
+
+    [Fact]
+    public async Task ShouldRejectMissingCategory()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+
+        fixture.Invoking(f => f.Janitor.Schedule(builder => builder.WithCategory(null!))).Should().Throw<ArgumentNullException>();
+        fixture.Invoking(f => f.Janitor.Schedule(builder => builder.WithCategory(" "))).Should().Throw<ArgumentException>();
+
+        fixture.Janitor.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ShouldReplaceTaskWithSameNameInAnotherCategory()
+    {
+        await using var fixture = new JanitorFixture(start: false);
+        fixture.Janitor.Schedule(builder => builder.WithName("Task").WithCategory("First").WithIntervalSchedule(TimeSpan.FromMinutes(1)).WithScheduledTask(() => { }));
+        var replacedTask = fixture.GetTask("Task");
+
+        fixture.Janitor.Schedule(builder => builder.WithName("Task").WithCategory("Second").WithIntervalSchedule(TimeSpan.FromMinutes(1)).WithScheduledTask(() => { }));
+
+        fixture.Janitor.Should().ContainSingle().Which.Category.Should().Be("Second");
+        await replacedTask.UntilState(TaskState.Deleted);
+    }
+
+    [Fact]
     public async Task ShouldRejectInvalidCronExpressionWhenTaskIsScheduled()
     {
         await using var fixture = new JanitorFixture(start: false);
