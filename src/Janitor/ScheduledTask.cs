@@ -16,6 +16,11 @@ namespace Janitor;
 public sealed class ScheduledTask
 {
     /// <summary>
+    /// The category of a task that wasn't given a category with <see cref="ScheduledTaskBuilder.WithCategory(string)"/>.
+    /// </summary>
+    public const string DefaultCategory = "Default";
+
+    /// <summary>
     /// Long waits are split into intervals of at most this length, so that changes to the system
     /// clock, or the machine being suspended, are picked up within this interval.
     /// </summary>
@@ -56,6 +61,7 @@ public sealed class ScheduledTask
 
     internal ScheduledTask(
         string name,
+        string category,
         ISchedule schedule,
         DelegateInvoker taskInvoker,
         DelegateInvoker? stateHandlerInvoker,
@@ -65,6 +71,7 @@ public sealed class ScheduledTask
         Action<ScheduledTask> onDeleted)
     {
         Name = name;
+        Category = category;
         Schedule = schedule;
         _taskInvoker = taskInvoker;
         _stateHandlerInvoker = stateHandlerInvoker;
@@ -97,6 +104,12 @@ public sealed class ScheduledTask
     /// Gets the name of the task.
     /// </summary>
     public string Name { get; }
+
+    /// <summary>
+    /// Gets the category of the task. A task that wasn't given a category with
+    /// <see cref="ScheduledTaskBuilder.WithCategory(string)"/> belongs to <see cref="DefaultCategory"/>.
+    /// </summary>
+    public string Category { get; }
 
     /// <summary>
     /// Gets the schedule that determines when the task is executed.

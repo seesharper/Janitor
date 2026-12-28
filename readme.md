@@ -151,6 +151,25 @@ foreach (var task in janitor)
 }
 ```
 
+### Categories
+
+Tasks can be grouped in categories with `WithCategory`. A task that isn't given a category belongs to the `Default` category (`ScheduledTask.DefaultCategory`), so `Category` is never `null`:
+
+```csharp
+janitor.Schedule(builder => builder
+    .WithName("SendEmails")
+    .WithCategory("Notifications")
+    .WithCronSchedule("0 14 * * 1")
+    .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
+
+foreach (var category in janitor.GroupBy(task => task.Category))
+{
+    Console.WriteLine($"{category.Key}: {string.Join(", ", category.Select(task => task.Name))}");
+}
+```
+
+A category is only a label. Task names are unique across categories: operations take the name of a task, and scheduling a task with the name of an existing task replaces that task, also when it is in another category.
+
 ## Dependency injection
 
 Janitor follows the same pattern as ASP.NET Core minimal APIs: dependencies are injected by declaring them as parameters of the delegate. Janitor creates a new container scope for each execution, and services are resolved from that scope. They must be registered in the `IServiceCollection`.
