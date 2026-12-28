@@ -7,8 +7,10 @@ namespace Janitor;
 /// Configures a task to be scheduled with <see cref="IJanitor.Schedule(Action{ScheduledTaskBuilder})"/>.
 /// </summary>
 /// <remarks>
-/// <see cref="WithName(string)"/>, <see cref="WithSchedule(ISchedule)"/> and <see cref="WithScheduledTask(Delegate)"/>
-/// are required. <see cref="WithStateHandler(Delegate)"/> is optional.
+/// A name, a schedule and a delegate to execute are required. The schedule is set with <see cref="WithSchedule(ISchedule)"/>,
+/// or with <see cref="WithCronSchedule(string, TimeZoneInfo?)"/>, <see cref="WithIntervalSchedule(TimeSpan)"/> or
+/// <see cref="WithRunOnceSchedule(DateTime)"/> for the schedules that come with Janitor. <see cref="WithStateHandler(Delegate)"/>
+/// is optional.
 /// </remarks>
 public sealed class ScheduledTaskBuilder
 {
@@ -45,6 +47,49 @@ public sealed class ScheduledTaskBuilder
         _schedule = schedule;
         return this;
     }
+
+    /// <summary>
+    /// Executes the task according to a cron expression. Short for
+    /// <c>WithSchedule(new CronSchedule(expression, timeZone))</c>.
+    /// </summary>
+    /// <param name="expression">
+    /// The cron expression. It has five fields, or six fields when the first field is seconds. Macros such as
+    /// <c>@daily</c> are also supported.
+    /// </param>
+    /// <param name="timeZone">The time zone the expression is evaluated in. Defaults to UTC.</param>
+    /// <returns>The builder, for chaining.</returns>
+    /// <exception cref="ArgumentNullException">The expression is null.</exception>
+    /// <exception cref="ArgumentException">The expression is empty or consists only of white space.</exception>
+    /// <exception cref="FormatException">The expression isn't a valid cron expression.</exception>
+    /// <seealso cref="CronSchedule"/>
+    public ScheduledTaskBuilder WithCronSchedule(string expression, TimeZoneInfo? timeZone = null)
+        => WithSchedule(new CronSchedule(expression, timeZone));
+
+    /// <summary>
+    /// Executes the task at a fixed interval. Short for <c>WithSchedule(new IntervalSchedule(interval))</c>.
+    /// </summary>
+    /// <param name="interval">
+    /// The time between executions, measured from when the previous scheduled execution completed. Executing the task
+    /// with <see cref="IJanitor.Run(string)"/> doesn't affect the schedule.
+    /// </param>
+    /// <returns>The builder, for chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The interval is zero or negative.</exception>
+    /// <seealso cref="IntervalSchedule"/>
+    public ScheduledTaskBuilder WithIntervalSchedule(TimeSpan interval)
+        => WithSchedule(new IntervalSchedule(interval));
+
+    /// <summary>
+    /// Executes the task once, at the given point in time, and then deletes it. Short for
+    /// <c>WithSchedule(new RunOnceSchedule(runAtUtc))</c>.
+    /// </summary>
+    /// <param name="runAtUtc">
+    /// When to execute the task. Times with <see cref="DateTimeKind.Local"/> are converted to UTC, and times with
+    /// <see cref="DateTimeKind.Unspecified"/> are treated as UTC.
+    /// </param>
+    /// <returns>The builder, for chaining.</returns>
+    /// <seealso cref="RunOnceSchedule"/>
+    public ScheduledTaskBuilder WithRunOnceSchedule(DateTime runAtUtc)
+        => WithSchedule(new RunOnceSchedule(runAtUtc));
 
     /// <summary>
     /// Sets the delegate to execute.
@@ -100,7 +145,7 @@ public sealed class ScheduledTaskBuilder
 
         if (_schedule is null)
         {
-            throw new InvalidOperationException($"The task '{_name}' must have a schedule. Call {nameof(WithSchedule)} when scheduling the task.");
+            throw new InvalidOperationException($"The task '{_name}' must have a schedule. Call {nameof(WithSchedule)}, {nameof(WithCronSchedule)}, {nameof(WithIntervalSchedule)} or {nameof(WithRunOnceSchedule)} when scheduling the task.");
         }
 
         if (_taskInvoker is null)

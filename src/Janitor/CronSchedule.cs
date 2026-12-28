@@ -17,11 +17,16 @@ public sealed class CronSchedule : ISchedule
     /// <summary>
     /// Initializes a new instance of the <see cref="CronSchedule"/> class.
     /// </summary>
-    /// <param name="expression">The cron expression. It has five fields, or six fields when the first field is seconds.</param>
+    /// <param name="expression">
+    /// The cron expression. It has five fields, or six fields when the first field is seconds. Macros such as
+    /// <c>@daily</c> are also supported.
+    /// </param>
     /// <param name="timeZone">
     /// The time zone the expression is evaluated in. Defaults to UTC. In a time zone with daylight saving time,
     /// <c>0 7 * * *</c> executes at 07:00 local time all year, rather than at 07:00 UTC.
     /// </param>
+    /// <exception cref="ArgumentNullException">The expression is null.</exception>
+    /// <exception cref="ArgumentException">The expression is empty or consists only of white space.</exception>
     /// <exception cref="FormatException">The expression isn't a valid cron expression.</exception>
     public CronSchedule(string expression, TimeZoneInfo? timeZone = null)
     {

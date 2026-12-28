@@ -117,7 +117,7 @@ public class SchedulerTests
         fixture.Invoking(f => f.Janitor.Schedule(b => b.WithSchedule(schedule).WithScheduledTask(task)))
             .Should().Throw<InvalidOperationException>().WithMessage("*name*");
         fixture.Invoking(f => f.Janitor.Schedule(b => b.WithName(TaskName).WithScheduledTask(task)))
-            .Should().Throw<InvalidOperationException>().WithMessage("*schedule*");
+            .Should().Throw<InvalidOperationException>().WithMessage("*must have a schedule. Call WithSchedule, WithCronSchedule, WithIntervalSchedule or WithRunOnceSchedule*");
         fixture.Invoking(f => f.Janitor.Schedule(b => b.WithName(TaskName).WithSchedule(schedule)))
             .Should().Throw<InvalidOperationException>().WithMessage("*WithScheduledTask*");
         fixture.Invoking(f => f.Janitor.Schedule(b => b.WithName(" "))).Should().Throw<ArgumentException>();

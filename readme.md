@@ -34,7 +34,7 @@ The following code schedules the method to be executed once, 60 seconds from now
 ```csharp
 janitor.Schedule(builder => builder
     .WithName("SendEmails")
-    .WithSchedule(new RunOnceSchedule(DateTime.UtcNow.AddSeconds(60)))
+    .WithRunOnceSchedule(DateTime.UtcNow.AddSeconds(60))
     .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
 ```
 
@@ -42,7 +42,15 @@ Tasks are executed once the janitor has been started, which is typically done by
 
 ## Schedules
 
-The janitor asks an `ISchedule` for the next point in time (UTC) at which a task should be executed:
+A schedule decides when a task is executed. Janitor comes with three schedules, and the builder has a method for each of them:
+
+| Builder method | Schedule | Executes the task |
+| --- | --- | --- |
+| `WithCronSchedule("0 14 * * 1")` | `CronSchedule` | According to a cron expression |
+| `WithIntervalSchedule(TimeSpan.FromMinutes(5))` | `IntervalSchedule` | At a fixed interval |
+| `WithRunOnceSchedule(DateTime.UtcNow.AddHours(1))` | `RunOnceSchedule` | Once, at the given point in time |
+
+Any other schedule can be used by implementing `ISchedule` and passing it to `WithSchedule` (see [Custom schedules](#custom-schedules)). The janitor asks the schedule for the next point in time (UTC) at which the task should be executed:
 
 ```csharp
 public interface ISchedule
@@ -63,41 +71,55 @@ Executions of a task never overlap. The next occurrence is calculated when the c
 
 ### Run once
 
-Janitor comes with `RunOnceSchedule`, which executes a task once at the given point in time and then deletes it. If the point in time has already passed when the task is scheduled, the task is deleted without being executed.
+`WithRunOnceSchedule` executes a task once at the given point in time and then deletes it. If the point in time has already passed when the task is scheduled, the task is deleted without being executed.
 
 ### Fixed interval
 
-A schedule that executes a task at a fixed interval can be implemented like this. The interval is measured from when the previous execution completed.
-
-```csharp
-public class TimeSpanSchedule(TimeSpan interval) : ISchedule
-{
-    public DateTime? GetNext(DateTime utcNow) => utcNow + interval;
-}
-```
+`WithIntervalSchedule` executes a task at a fixed interval. The first execution is one interval after the task starts, and after that the interval is measured from when the previous scheduled execution completed. Executing the task with `Run` doesn't affect the schedule: an occurrence that becomes due while `Run` is executing the task executes as soon as that execution has completed.
 
 ### Cron expressions
 
-Janitor comes with `CronSchedule`, which follows a cron expression. Expressions are parsed by the [Cronos](https://github.com/HangfireIO/Cronos) library. Both the standard format with five fields and a format with six fields, where the first field is seconds, are supported, as are macros such as `@daily`.
+`WithCronSchedule` executes a task according to a cron expression. Expressions are parsed by the [Cronos](https://github.com/HangfireIO/Cronos) library. Both the standard format with five fields and a format with six fields, where the first field is seconds, are supported, as are macros such as `@daily`.
 
 So if we wanted to execute `SendEmailToValuedCustomers` every Monday at 2 PM (UTC):
 
 ```csharp
 janitor.Schedule(builder => builder
     .WithName("SendEmails")
-    .WithSchedule(new CronSchedule("0 14 * * 1"))
+    .WithCronSchedule("0 14 * * 1")
     .WithScheduledTask((CancellationToken cancellationToken) => SendEmailToValuedCustomers(cancellationToken)));
 ```
 
 Expressions are evaluated in UTC unless you pass a time zone. In a time zone with daylight saving time, this executes at 2 PM local time all year:
 
 ```csharp
-new CronSchedule("0 14 * * 1", TimeZoneInfo.FindSystemTimeZoneById("Europe/Oslo"))
+.WithCronSchedule("0 14 * * 1", TimeZoneInfo.FindSystemTimeZoneById("Europe/Oslo"))
 ```
 
-An invalid expression throws a `FormatException` when the schedule is created.
+An invalid expression throws a `FormatException` when the task is scheduled.
 
 > [crontab guru](https://crontab.guru/) is handy for building cron expressions.
+
+### Custom schedules
+
+This schedule executes a task at each of the given points in time. After the last one, it returns `null`, which deletes the task:
+
+```csharp
+public class FixedTimesSchedule(params DateTime[] utcTimes) : ISchedule
+{
+    public DateTime? GetNext(DateTime utcNow)
+        => utcTimes.Where(time => time > utcNow).Select(time => (DateTime?)time).Min();
+}
+```
+
+Custom schedules are passed to `WithSchedule`:
+
+```csharp
+janitor.Schedule(builder => builder
+    .WithName("Reminders")
+    .WithSchedule(new FixedTimesSchedule(firstReminderUtc, secondReminderUtc))
+    .WithScheduledTask((CancellationToken cancellationToken) => SendReminder(cancellationToken)));
+```
 
 ## Task management
 
@@ -136,7 +158,7 @@ Janitor follows the same pattern as ASP.NET Core minimal APIs: dependencies are 
 ```csharp
 janitor.Schedule(builder => builder
     .WithName("SendEmails")
-    .WithSchedule(new CronSchedule("0 14 * * 1"))
+    .WithCronSchedule("0 14 * * 1")
     .WithScheduledTask(async (IDbConnection dbConnection, CancellationToken cancellationToken) =>
     {
         // Use the connection here...
@@ -158,7 +180,7 @@ A state handler is invoked every time a task changes state. This is useful for a
 ```csharp
 janitor.Schedule(builder => builder
     .WithName("SendEmails")
-    .WithSchedule(new CronSchedule("0 14 * * 1"))
+    .WithCronSchedule("0 14 * * 1")
     .WithStateHandler(async (string name, TaskState state, Exception? exception, ITaskStatusStore statusStore) =>
     {
         await statusStore.Save(name, state, exception?.Message);
@@ -209,7 +231,7 @@ var host = Host.CreateDefaultBuilder(args)
         {
             janitor.Schedule(builder => builder
                 .WithName("MyTask")
-                .WithSchedule(new TimeSpanSchedule(TimeSpan.FromSeconds(5)))
+                .WithIntervalSchedule(TimeSpan.FromSeconds(5))
                 .WithScheduledTask(async (CancellationToken cancellationToken) =>
                 {
                     await Task.Delay(100, cancellationToken);
